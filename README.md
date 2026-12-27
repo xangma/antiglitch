@@ -139,6 +139,16 @@ the conjugated central bin. The added phase relative to the centre is the
 second difference, unchanged by a common rotation or arrival delay. The
 magnitude control uses the same amplitudes and retains the central phase.
 
+Add `--joint_bank training.npz` for local Bayesian controls. Use the training
+archive from the same experiment. Both fits mix over 96 lognormal shapes
+and 163 sample delays, uniform over grid points. The joint fit also mixes
+over training mergers. Each component has independent prior probability
+½ of being present. Whiten and normalise each atom for the event. Integrate
+circular Gaussian amplitudes jointly with RMS time-domain norms 20 and 12
+for glitch and merger and unit complex noise per interior bin. Subtract
+only the posterior mean glitch. This finite bank approximates continuous
+inference and assumes independent noise bins.
+
 ### Predicting the merger from earlier strain
 
 Regenerate both injection archives above. Add `--broad` to the training

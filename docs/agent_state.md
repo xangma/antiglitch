@@ -86,3 +86,6 @@ fixed. Reuse `fit_bank` in `scripts/eval_static.py` for a joint Bayesian baselin
 Checked linear phase, chirps, silence and gradients with joint and reconstruction
 pytest cases in `tests/es/test_compare_models.py` and Ruff E9/F. Repeat the broad
 noise-pair training with both README controls. Reserve calibration and test.
+Compared `_joint_mean` with a direct covariance solve and verified the CLI
+with the comparison and parity suites. Compare both Bayesian models on
+identical crops. Score loud triggers by mass, plus background removal.

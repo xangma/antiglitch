@@ -47,6 +47,59 @@ def archive_power(path, ids, data, freqs, inv, *, normalized):
     return [p if ok else None for p, ok in zip(residual.tolist(), valid.tolist(), strict=True)]
 
 
+def _lognormal_bank(freqs, dtype=torch.complex64):
+    f0, gamma = torch.cartesian_prod(
+        torch.logspace(1, np.log10(600), 16, device=freqs.device),
+        torch.logspace(np.log10(0.25), np.log10(8), 6, device=freqs.device),
+    ).T
+    zeros = torch.zeros_like(f0)
+    bank = torch_fglitch_from_sample(torch.ones_like(f0), zeros, f0, gamma, zeros, freqs, out_dtype=dtype)
+    return f0, gamma, bank
+
+
+def _joint_mean(x, glitches, mergers, chunk=128):
+    """Posterior mean glitch, integrating both complex amplitudes and both atom indices."""
+    def atoms(bank, variance):
+        norm = bank.norm(dim=1, keepdim=True)
+        if not (torch.isfinite(norm) & (norm > 0)).all():
+            raise ValueError("Invalid whitened template energy")
+        return torch.nn.functional.pad(bank * (np.sqrt(variance) / norm), (0, 0, 1, 0))
+
+    g, h = atoms(glitches, 200), atoms(mergers, 72)
+    b = (x @ h.mH)[:, None, :]
+    hh = 1 + h.abs().square().sum(1)
+    evidence, means = [], []
+    for i, block in enumerate(g.split(chunk)):
+        # Schur complement of I + T†T, T = [glitch, merger], unit complex noise.
+        a = (x @ block.mH)[..., None]
+        gg = 1 + block.abs().square().sum(1, keepdim=True)
+        cross = block.conj() @ h.T
+        schur = hh - cross.abs().square() / gg
+        residual = b - cross.conj() * (a / gg)
+        logits = a.abs().square() / gg - gg.log() + residual.abs().square() / schur - schur.log()
+        # Each zero atom has the same mass as all nonzero atoms of its family together.
+        logits[..., 0] += np.log(len(mergers))
+        if i == 0:
+            logits[:, 0] += np.log(len(glitches))
+        evidence.append(logits.logsumexp(-1))
+        mean = (a - cross * (residual / schur)) / gg
+        means.append((logits.softmax(-1) * mean).sum(-1))
+    return (torch.cat(evidence, 1).softmax(1) * torch.cat(means, 1)) @ g
+
+
+def joint_bayes(data, freqs, inv, mergers):
+    """Reuse each detector PSD across independent observations in repeated catalogue order."""
+    _, _, bank = _lognormal_bank(freqs, torch.complex128)
+    dt = torch.arange(-81, 82, device=data.device, dtype=torch.float64) / 8192
+    delay = torch.exp(-2j * torch.pi * dt[:, None] * freqs[1:-1])
+    glitches = (bank[:, None, 1:-1] * delay).flatten(0, 1)
+    x = data.reshape(-1, len(inv), len(freqs))[..., 1:-1].cdouble()
+    signals = mergers[:, 1:-1].cdouble()
+    rows = [_joint_mean(obs, glitches * w, signals * w)
+            for obs, w in zip(x.unbind(1), inv[:, 1:-1], strict=True)]
+    return torch.nn.functional.pad(torch.stack(rows, 1), (1, 1)).reshape_as(data).to(data)
+
+
 def fit_bank(data, freqs, inv, method="analytic"):
     """Fit a whitened lognormal or analytic sine-Gaussian within ±10 ms."""
     if method in ("wavelet", "wavelet_bayes"):
@@ -54,13 +107,9 @@ def fit_bank(data, freqs, inv, method="analytic"):
         centre, q = torch.cartesian_prod(torch.logspace(np.log10(40), 3, 16, dtype=torch.float64),
                                         torch.linspace(3, 12, 6, dtype=torch.float64)).T.to(data.device)
         bank = torch.exp(-((freqs / centre[:, None] - 1) * q[:, None] / 2).square())
-    elif method in ("analytic", "refined"):
-        f0, gamma = torch.cartesian_prod(
-            torch.logspace(1, np.log10(600), 16, device=data.device),
-            torch.logspace(np.log10(0.25), np.log10(8), 6, device=data.device),
-        ).T
-        zeros = torch.zeros_like(f0)
-        bank = torch_fglitch_from_sample(torch.ones_like(f0), zeros, f0, gamma, zeros, freqs)
+    elif method in ("analytic", "refined", "lognormal_bayes"):
+        dtype = torch.complex128 if method == "lognormal_bayes" else torch.complex64
+        f0, gamma, bank = _lognormal_bank(freqs, dtype)
     else:
         raise ValueError(f"Unknown bank method {method}")
     unit = bank[None] * inv[:, None]
@@ -69,7 +118,7 @@ def fit_bank(data, freqs, inv, method="analytic"):
     # A one-sided complex correlation maximizes over phase for each time shift.
     corr = torch.fft.ifft(unit.conj() * data[:, None], n=1024, norm="forward")
     shifts = torch.arange(-81, 82, device=data.device)
-    if method == "wavelet_bayes":
+    if method in ("wavelet_bayes", "lognormal_bayes"):
         # Equal prior odds of noise vs one uniformly chosen unit atom. Circular
         # Gaussian coefficient variance 200 and unit whitened complex noise variance.
         norm = energy.clamp_min(1e-12).sqrt()[..., None]

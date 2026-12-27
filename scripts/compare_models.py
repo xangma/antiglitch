@@ -107,6 +107,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--joint_weight", type=float, help="Joint glitch and merger heads with this paired distortion penalty")
     ap.add_argument("--noise_pair", action="store_true", help="Train the joint glitch head with off-centre noise pairs")
     ap.add_argument("--phase_evolution", choices=("curvature", "magnitude"), help="Joint spectral phase features or control")
+    ap.add_argument("--joint_bank", help="Joint Bayesian local fit with a training-only merger archive")
     ap.add_argument("--context_bank", help="Predict real-trigger mergers from earlier strain using training templates")
     ap.add_argument("--shuffle_context", action="store_true", help="Rotate merger predictions between validation events")
     ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
@@ -511,7 +512,8 @@ def _compare_waveforms(args, outdir):
     """Train for a fixed budget. Only evaluate the final weights on validation."""
     import torch
     from scripts.eval_static import (
-        archive_power, bank_estimate, central_power, load_injections, merger_context, signal_response, waveform_examples,
+        archive_power, bank_estimate, central_power, joint_bayes, load_injections,
+        merger_context, signal_response, waveform_examples,
     )
     from antiglitch.cvnn.es.loaders import make_dataloaders
     from antiglitch.cvnn.es_cvnn_models import WaveformCNN
@@ -584,6 +586,8 @@ def _compare_waveforms(args, outdir):
                   groups=ds.group_ids.tolist(), options=vars(args), models={})
     if args.real_benchmark or joint:
         report["sources"] = ds.test_ids.tolist()
+    if args.joint_bank:
+        report["joint_sha256"] = sha256(Path(args.joint_bank).read_bytes()).hexdigest()
     if args.context_bank:
         gain, distortion = signal_response(*context, signal)
         report.update(context_sha256=context_hash, context_weighting="power9", context_gain=gain.tolist(),
@@ -599,6 +603,8 @@ def _compare_waveforms(args, outdir):
     frozen = None
     if args.match_reference:
         frozen = json.loads(Path(args.match_reference).read_text())
+        if frozen.get("joint_sha256") != report.get("joint_sha256"):
+            raise ValueError("Matching reference must use the same joint bank")
         if (any(frozen.get(k) != report.get(k) for k in ("context_sha256", "context_weighting")) or
                 frozen["options"].get("shuffle_context", False) != args.shuffle_context):
             raise ValueError("Matching reference must use the same inspiral context")
@@ -640,6 +646,9 @@ def _compare_waveforms(args, outdir):
     score("unchanged", torch.zeros_like(base))
     score("analytic", base)
     score("analytic_twice", base + bank_estimate(observed - base, freqs, weights))
+    if args.joint_bank:
+        score("lognormal_bayes", bank_estimate(observed, freqs, weights, "lognormal_bayes"))
+        score("joint_bayes", joint_bayes(observed, freqs, inv[:n], injections(args.joint_bank, train.dataset)))
     if args.real_benchmark:
         for method in ("refined", "wavelet", "wavelet_bayes"):
             score(method, bank_estimate(observed, freqs, weights, method))
@@ -688,6 +697,8 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("Inspiral context requires joint replay with validation injections")
     if (args.noise_pair or args.phase_evolution) and args.joint_weight is None:
         raise ValueError("--noise_pair or --phase_evolution requires --joint_weight")
+    if args.joint_bank and (args.joint_weight is None or args.context_bank):
+        raise ValueError("--joint_bank requires local joint estimation")
     if args.real_benchmark and not args.replay_dir:
         raise ValueError("Use --real_benchmark with frozen weights via --replay_dir")
     outdir = Path(args.outdir).resolve()

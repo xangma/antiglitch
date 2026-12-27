@@ -394,6 +394,27 @@ def test_real_benchmark(tmp_path):
     assert archive_power(path, ids, x*2, f, inv, normalized=True) == [None]
 
 
+def test_joint_bayes_against_data_covariance():
+    import torch
+    from scripts.eval_static import _joint_mean
+
+    g = torch.eye(3, dtype=torch.complex128)[:2]
+    h = torch.stack((g[0], (g[0] + 1j*g[1])/2**.5))
+    x = torch.tensor([[0, 0, 0], [2+4j, 3-1j, 1], [20j, -10, 3]], dtype=g.dtype)
+    weights, fits = [], []
+    for a in (g[0]*0, *g):
+        for b in (h[0]*0, *h):
+            cov = torch.eye(3) + 200*torch.outer(a, a.conj()) + 72*torch.outer(b, b.conj())
+            y = torch.linalg.solve(cov, x.T).T
+            prior = (1 if a.any() else 2) * (1 if b.any() else 2)
+            weights.append(prior * (-(x.conj()*y).sum(1).real).exp() / torch.linalg.det(cov).real)
+            fits.append(200 * (y @ a.conj())[:, None] * a)
+    p = torch.stack(weights)
+    expected = (p[..., None] * torch.stack(fits)).sum(0) / p.sum(0)[:, None]
+    torch.testing.assert_close(_joint_mean(x, g, h, 1), expected)
+    torch.testing.assert_close(_joint_mean(x*1j, g, h.repeat(2, 1)), expected*1j)
+
+
 def test_inspiral_context():
     import numpy as np
     import torch
@@ -503,6 +524,10 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
     replayed = json.loads((dest / "waveforms.json").read_text())
     np.testing.assert_array_equal(replayed["context_gain"], 0)
     assert replayed["models"] == second
+    bayes = tmp_path / "bayes"
+    compare_models.main([*options, "--replay_dir", str(joint), "--joint_bank", str(training), "--outdir", str(bayes)])
+    scores = json.loads((bayes / "waveforms.json").read_text())["models"]["joint_bayes"]["scores"]
+    assert np.isfinite(list(scores.values())).all()
 
 
 def test_phase_grid_uses_shared_optimizer_and_distinct_models(tmp_path, monkeypatch, raw_catalogue):
