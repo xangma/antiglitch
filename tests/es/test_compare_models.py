@@ -330,6 +330,53 @@ def test_joint_estimator_and_paired_loss(evolution):
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
+def test_phase_controls():
+    import torch
+    from antiglitch.cvnn.es_cvnn_models import WaveformCNN
+
+    x = torch.randn(4, 513, dtype=torch.complex64)
+    rot = torch.exp(6j * torch.rand_like(x.real))
+    for variant in ("blind", "mask", "split", "cartesian", "radial"):
+        model = WaveformCNN(variant=variant, correction=False, joint=True)
+        y = model(x, components=True)
+        if variant in ("blind", "mask"):
+            # Blind predicts from amplitudes alone. Mask borrows only the observed phase.
+            rotated = model(x * rot, components=True) if variant == "blind" else model(x, rotation=rot, components=True)
+            torch.testing.assert_close(rotated, y)
+        else:
+            assert not torch.allclose(model(1j*x), 1j*y[0])
+        sum(v.abs().mean() for v in y).backward()
+        assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+
+    # Every paired real filter [A B; C D] implements W z + V conj(z).
+    for layer in WaveformCNN(variant="radial", correction=False, joint=True).layers:
+        (a, b), (c, d) = (row.chunk(2, 1) for row in layer.weight.chunk(2, 0))
+        w, v = (a+d+1j*(c-b))/2, (a-d+1j*(c+b))/2
+        z = torch.randn(2, w.size(1), 63, dtype=x.dtype)
+        kw = dict(padding=layer.padding, dilation=layer.dilation)
+        conv = torch.nn.functional.conv1d
+        actual = layer(torch.cat((z.real, z.imag), 1))
+        torch.testing.assert_close(torch.complex(*actual.chunk(2, 1)), conv(z, w, **kw) + conv(z.conj(), v, **kw))
+
+
+def test_trigger_subsets():
+    import numpy as np
+
+    class Sample:
+        group_ids = np.repeat(np.arange(24), 2)
+        train_ids = np.array([("H1", "koi", i) for i in range(48)])
+        X_raw = np.zeros((48, 513), np.complex64)
+
+        def __len__(self):
+            return len(self.group_ids)
+
+    ds = Sample()
+    small, large = [compare_models._trigger_map(ds, f, 123) for f in (.125, .5)]
+    assert set(small) < set(large) and len(small) == len(large) == len(ds)
+    np.testing.assert_array_equal(np.unique(small), np.flatnonzero(np.isin(ds.group_ids, ds.group_ids[small])))
+    assert len(set(small)) == 6 and set(small) != set(compare_models._trigger_map(ds, .125, 124))
+
+
 def test_training_targets_exclude_signals():
     import torch
 
@@ -500,16 +547,18 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
             assert row == models[key]
 
     joint = tmp_path / "joint"
-    options = [*args, "--joint_weight", "1", "--noise_pair", "--injections", str(signals)]
+    options = [*args, "--joint_weight", "1", "--noise_pair", "--injections", str(signals),
+               "--waveform_models", "real", "complex", "radial", "mask", "blind", "split", "cartesian",
+               "--natural_phase", "--trigger_fraction", ".25"]
     with pytest.raises(ValueError, match="training injections"):
         compare_models.main(options)
     compare_models.main([*options, "--train_injections", str(training), "--outdir", str(joint)])
     loaded = tmp_path / "loaded"
     with pytest.raises(ValueError, match="metadata mismatch"):
-        compare_models.main([*args, "--joint_weight", "1", "--replay_dir", str(joint), "--outdir", str(loaded)])
+        compare_models.main([*options, "--trigger_fraction", "1", "--replay_dir", str(joint), "--outdir", str(loaded)])
     compare_models.main([*options, "--replay_dir", str(joint), "--outdir", str(loaded)])
     first, second = [json.loads((p / "waveforms.json").read_text())["models"] for p in (joint, loaded)]
-    for name in ("complex_joint_7", "radial_joint_7", "real_joint_7"):
+    for name in (k for k in first if k.endswith("_joint_7")):
         assert np.isfinite(first[name]["loss"]).all()
         assert first[name]["scores"] == second[name]["scores"]
 

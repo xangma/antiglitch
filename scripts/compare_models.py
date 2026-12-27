@@ -93,6 +93,8 @@ class AblationCfg:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    from antiglitch.cvnn.es_cvnn_models import WaveformCNN
+
     ap = argparse.ArgumentParser(
         description=(
             "Compare phase models or run transformer ablations with AdamW."
@@ -106,13 +108,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
     ap.add_argument("--joint_weight", type=float, help="Joint glitch and merger heads with this paired distortion penalty")
     ap.add_argument("--noise_pair", action="store_true", help="Train the joint glitch head with off-centre noise pairs")
+    ap.add_argument("--natural_phase", action="store_true", help="Keep real training triggers at measured phase")
+    ap.add_argument("--trigger_fraction", type=float, default=1., help="Fraction of real training groups per stratum")
     ap.add_argument("--phase_evolution", choices=("curvature", "magnitude"), help="Joint spectral phase features or control")
     ap.add_argument("--joint_bank", help="Joint Bayesian local fit with a training-only merger archive")
     ap.add_argument("--context_bank", help="Predict real-trigger mergers from earlier strain using training templates")
     ap.add_argument("--shuffle_context", action="store_true", help="Rotate merger predictions between validation events")
     ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
     ap.add_argument("--real_benchmark", action="store_true", help="Replay archived fits and refit conventional controls")
-    ap.add_argument("--waveform_models", nargs="+", choices=("real", "complex", "radial"))
+    ap.add_argument("--waveform_models", nargs="+", choices=WaveformCNN.variants)
     ap.add_argument("--match_reference", help="Freeze subtraction strengths from a prior validation replay")
     modes.add_argument(
         "--phase_comparison", nargs="?", const="all", choices=("primary", "all"),
@@ -440,7 +444,23 @@ def _joint_loss(model, base, signal, glitch, known, penalty, background=None):
     return loss
 
 
-def _train_waveform(args, seed, model, x, fit, target, reference, pairs=None):
+def _trigger_map(ds, fraction, seed):
+    """Repeat nested subsets at fixed update count. Stratify groups by the first event."""
+    import torch
+    from scripts.eval_static import central_power
+
+    rng = np.random.default_rng(seed)
+    groups, first = np.unique(ds.group_ids, return_index=True)
+    loud = central_power(torch.as_tensor(ds.X_raw[first])) > 2
+    strata = {}
+    for group, (ifo, kind, _), flag in zip(groups, ds.train_ids[first].tolist(), loud.tolist(), strict=True):
+        strata.setdefault((ifo, kind, flag), []).append(group)
+    selected = [g for ids in strata.values() for g in rng.permutation(ids)[:max(1, round(len(ids) * fraction))]]
+    members = np.flatnonzero(np.isin(ds.group_ids, selected))
+    return np.resize(rng.permutation(members), len(ds))
+
+
+def _train_waveform(args, seed, model, x, fit, target, reference, pairs=None, trigger_map=None):
     import torch
     from antiglitch.cvnn.es.sgd_trainer import _warmup_cosine_lr_lambda
 
@@ -462,6 +482,11 @@ def _train_waveform(args, seed, model, x, fit, target, reference, pairs=None):
             optimizer.zero_grad(set_to_none=True)
             if pairs is not None:
                 triggers, bank, inv = pairs
+                if trigger_map is not None:
+                    mapped = ix // sources * sources + trigger_map[ix % sources]
+                    ix = torch.where(case == 3, mapped, ix)
+                if args.natural_phase:
+                    rot = torch.where(case[:, None] == 3, 1., rot)
                 # Redraw the merger independently of the source and whiten with the recipient PSD.
                 phase, strength, loud = torch.rand(3, len(ix), 1, device=x.device, generator=rng)
                 s = bank[torch.randint(sources, ix.shape, device=x.device, generator=rng)] * inv[ix]
@@ -654,29 +679,37 @@ def _compare_waveforms(args, outdir):
             score(method, bank_estimate(observed, freqs, weights, method))
     variants = args.waveform_models or ("real", "complex")
     for seed in args.waveform_seeds:
+        mapping = None
+        if args.trigger_fraction < 1:
+            indices = _trigger_map(train.dataset, args.trigger_fraction, seed)
+            mapping = torch.as_tensor(indices, device=device)
+            report.setdefault("training_triggers", {})[seed] = np.unique(indices).tolist()
         for correction, variant in product((False,) if joint else (False, True), dict.fromkeys(variants)):
             name = variant + ("_joint" if joint else "_correction" if correction else "_direct")
-            complex_conv = variant == "complex"
             torch.manual_seed(seed)
-            model = WaveformCNN(complex_conv=complex_conv, correction=correction,
-                                radial=variant == "radial", joint=joint, evolution=args.phase_evolution).to(device)
+            model = WaveformCNN(variant=variant, correction=correction, joint=joint, evolution=args.phase_evolution).to(device)
             key = f"{name}_{seed}"
-            metadata = dict(correction=correction, complex_conv=complex_conv, manifest_hash=ds.manifest_hash, seed=seed)
+            metadata = dict(correction=correction, complex_conv=model.complex_conv, variant=variant,
+                            manifest_hash=ds.manifest_hash, seed=seed)
             if model.radial:
                 metadata["radial"] = True
             if joint:
-                metadata.update(joint_weight=args.joint_weight, noise_pair=args.noise_pair, evolution=args.phase_evolution)
+                metadata.update(joint_weight=args.joint_weight, noise_pair=args.noise_pair, evolution=args.phase_evolution,
+                                natural_phase=args.natural_phase, trigger_fraction=args.trigger_fraction)
             path = Path(args.replay_dir or outdir) / f"{key}.pt"
             if args.replay_dir:
                 ckpt = torch.load(path, map_location=device, weights_only=True)
                 ckpt.setdefault("noise_pair", False)
                 ckpt.setdefault("evolution", None)
+                ckpt.setdefault("variant", "complex" if ckpt["complex_conv"] else "radial" if ckpt.get("radial") else "real")
+                ckpt.setdefault("natural_phase", False)
+                ckpt.setdefault("trigger_fraction", 1.)
                 if any(ckpt[k] != v for k, v in metadata.items()):
                     raise ValueError(f"Checkpoint metadata mismatch for {key}")
                 model.load_state_dict(ckpt["model_state"])
                 history = []
             else:
-                history = _train_waveform(args, seed, model, x, fit, target, reference, pairs)
+                history = _train_waveform(args, seed, model, x, fit, target, reference, pairs, mapping)
                 torch.save(dict(model_state=model.state_dict(), **metadata), path)
             digest = sha256(path.read_bytes()).hexdigest()
             if frozen is not None and frozen["models"][key].get("checkpoint_sha256") != digest:
@@ -695,8 +728,10 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("Shuffling requires a context bank")
     if args.context_bank and not (args.replay_dir and args.injections and args.joint_weight is not None):
         raise ValueError("Inspiral context requires joint replay with validation injections")
-    if (args.noise_pair or args.phase_evolution) and args.joint_weight is None:
-        raise ValueError("--noise_pair or --phase_evolution requires --joint_weight")
+    if not 0 < args.trigger_fraction <= 1:
+        raise ValueError("Use a trigger fraction in (0, 1]")
+    if (args.noise_pair or args.phase_evolution or args.natural_phase or args.trigger_fraction < 1) and args.joint_weight is None:
+        raise ValueError("These training controls require --joint_weight")
     if args.joint_bank and (args.joint_weight is None or args.context_bank):
         raise ValueError("--joint_bank requires local joint estimation")
     if args.real_benchmark and not args.replay_dir:

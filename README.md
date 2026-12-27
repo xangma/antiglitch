@@ -129,6 +129,25 @@ two noise windows are exchangeable given the glitch, their difference has
 zero conditional mean given the sum. Trigger selection and changing detector
 noise can bias this [noisy target](https://proceedings.mlr.press/v80/lehtinen18a.html).
 
+### Measured glitch phase
+
+Use the broad joint training recipe with `--noise_pair --natural_phase` and
+`--waveform_models real cartesian complex split radial mask blind`. Keep merger
+phases random. Omit `--natural_phase` to rotate each real trigger and its paired
+background together. Repeat with `--trigger_fraction 0.125` to reuse a subset
+of measured triggers at fixed updates. Each seed samples whole training groups
+by detector, class and initial power above or below two. Synthetic mixtures,
+off-centre noise for them and the merger bank stay fixed. Match flags on replay.
+
+`cartesian` removes biases from `real`. Both mix the two quadratures freely.
+`split` uses complex filters with separate SiLU gates on each quadrature.
+`complex` ties weights with a radial gate. The same gate with free paired
+filters (`radial`) implements Wz + V conj(z). The last two controls see only
+magnitude. `blind` predicts complex spectra directly and `mask` attaches the
+observed phase to predicted amplitudes. For a frozen sensitivity check, pass
+unit phasors as `rotation` to both paired forwards. This rotates inputs and
+undoes the rotation on both predictions before tapering.
+
 ### Single-detector phase evolution
 
 Train and replay the joint models with `--phase_evolution curvature` and

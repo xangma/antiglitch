@@ -94,3 +94,13 @@ power, solve the residual quadratic on the other loud groups for the smallest
 fraction reaching mean joint Bayesian residual power, capped at one. Refit
 within paired bootstrap draws. Next, investigate glitch shape errors on Koi
 Fish before model selection. Reserve calibration and test.
+
+## Measured glitch phase
+
+Test whether complex weight tying helps at fixed updates and fewer real triggers.
+Extended `WaveformCNN` in `antiglitch/cvnn/es_cvnn_models.py` and `_train_waveform`
+in `scripts/compare_models.py`. Kept `waveform_examples` in `scripts/eval_static.py`
+fixed for paired comparisons. Reused radial as the widely linear control.
+Checked `tests/es/test_compare_models.py`, deterministic parity and Ruff E9/F.
+Next run the README phase controls with broad training and the repeated
+validation draws above, then verify replay and matched removal.
