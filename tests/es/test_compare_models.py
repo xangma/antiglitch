@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from antiglitch.cvnn import WaveformCNN
 from scripts import compare_models
 from scripts.compare_models import _build_grid, _extract_metrics, build_arg_parser
 
@@ -276,7 +277,6 @@ def test_primary_phase_comparison():
 @pytest.mark.parametrize("correction", [False, True])
 def test_waveform_reconstruction(correction):
     import torch
-    from antiglitch.cvnn.es_cvnn_models import WaveformCNN
 
     x, h = torch.randn(2, 3, 513, dtype=torch.complex64)
     rot = torch.exp(torch.tensor(0.71j))
@@ -297,7 +297,6 @@ def test_waveform_reconstruction(correction):
 @pytest.mark.parametrize("evolution", [None, "curvature", "magnitude"])
 def test_joint_estimator_and_paired_loss(evolution):
     import torch
-    from antiglitch.cvnn.es_cvnn_models import WaveformCNN
     from scripts.eval_static import signal_response
 
     model = WaveformCNN(complex_conv=True, correction=False, joint=True, evolution=evolution)
@@ -330,33 +329,60 @@ def test_joint_estimator_and_paired_loss(evolution):
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
-def test_phase_controls():
+@pytest.mark.parametrize("variant", ["blind", "mask", "split", "cartesian", "radial"])
+def test_phase_controls(variant):
     import torch
-    from antiglitch.cvnn.es_cvnn_models import WaveformCNN
 
     x = torch.randn(4, 513, dtype=torch.complex64)
     rot = torch.exp(6j * torch.rand_like(x.real))
-    for variant in ("blind", "mask", "split", "cartesian", "radial"):
-        model = WaveformCNN(variant=variant, correction=False, joint=True)
-        y = model(x, components=True)
-        if variant in ("blind", "mask"):
-            # Blind predicts from amplitudes alone. Mask borrows only the observed phase.
-            rotated = model(x * rot, components=True) if variant == "blind" else model(x, rotation=rot, components=True)
-            torch.testing.assert_close(rotated, y)
-        else:
-            assert not torch.allclose(model(1j*x), 1j*y[0])
-        sum(v.abs().mean() for v in y).backward()
-        assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+    model = WaveformCNN(variant=variant, correction=False, joint=True)
+    y = model(x, components=True)
+    if variant == "blind":
+        torch.testing.assert_close(model(x * rot, components=True), y)
+    elif variant == "mask":
+        # Undo only the observed phase supplied at reconstruction.
+        torch.testing.assert_close(model(x, rotation=rot, components=True), y)
+    else:
+        assert not torch.allclose(model(1j*x), 1j*y[0])
+    sum(v.abs().mean() for v in y).backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_radial_filters_are_widely_linear():
+    import torch
+    from torch.nn.functional import conv1d
 
     # Every paired real filter [A B; C D] implements W z + V conj(z).
     for layer in WaveformCNN(variant="radial", correction=False, joint=True).layers:
         (a, b), (c, d) = (row.chunk(2, 1) for row in layer.weight.chunk(2, 0))
         w, v = (a+d+1j*(c-b))/2, (a-d+1j*(c+b))/2
-        z = torch.randn(2, w.size(1), 63, dtype=x.dtype)
+        z = torch.randn(2, w.size(1), 63, dtype=torch.complex64)
         kw = dict(padding=layer.padding, dilation=layer.dilation)
-        conv = torch.nn.functional.conv1d
         actual = layer(torch.cat((z.real, z.imag), 1))
-        torch.testing.assert_close(torch.complex(*actual.chunk(2, 1)), conv(z, w, **kw) + conv(z.conj(), v, **kw))
+        expected = conv1d(z, w, **kw) + conv1d(z.conj(), v, **kw)
+        torch.testing.assert_close(torch.complex(*actual.chunk(2, 1)), expected)
+
+
+def test_invalid_model_list_writes_nothing(tmp_path):
+    outdir = tmp_path / "invalid"
+    with pytest.raises(ValueError, match="Magnitude-only"):
+        compare_models.main(["--outdir", str(outdir), "--waveform_seeds", "7", "--waveform_models", "real", "mask"])
+    assert not outdir.exists()
+
+
+@pytest.mark.parametrize("variant", ["real", "complex", "radial"])
+def test_legacy_waveform_checkpoint(tmp_path, variant):
+    import torch
+
+    path = tmp_path / "legacy.pt"
+    flags = {"complex_conv": variant == "complex"}
+    if variant == "radial":
+        flags["radial"] = True
+    torch.save(dict(model_state={}, **flags), path)
+    expected = dict(variant=variant, noise_pair=False, evolution=None, natural_phase=False, trigger_fraction=1., **flags)
+    assert compare_models._load_waveform_checkpoint(path, expected, "cpu") == {}
+    with pytest.raises(ValueError, match="natural_phase"):
+        compare_models._load_waveform_checkpoint(path, dict(expected, natural_phase=True), "cpu")
 
 
 def test_trigger_subsets():
@@ -489,9 +515,9 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
     import numpy as np
     import torch
 
-    args = ["--datadir", str(raw_catalogue), "--outdir", str(tmp_path), "--waveform_seeds", "7",
-            "--waveform_models", "real", "complex", "radial",
-            "--sgd_epochs", "1", "--sgd_warmup_steps", "0"]
+    common = ["--datadir", str(raw_catalogue), "--outdir", str(tmp_path), "--waveform_seeds", "7",
+              "--sgd_epochs", "1", "--sgd_warmup_steps", "0"]
+    args = [*common, "--waveform_models", "real", "complex", "radial"]
     compare_models.main(args)
     report = json.loads((tmp_path / "waveforms.json").read_text())
     assert report["split"] == "validation"
@@ -547,8 +573,8 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
             assert row == models[key]
 
     joint = tmp_path / "joint"
-    options = [*args, "--joint_weight", "1", "--noise_pair", "--injections", str(signals),
-               "--waveform_models", "real", "complex", "radial", "mask", "blind", "split", "cartesian",
+    options = [*common, "--joint_weight", "1", "--noise_pair", "--injections", str(signals),
+               "--waveform_models", *WaveformCNN.variants,
                "--natural_phase", "--trigger_fraction", ".25"]
     with pytest.raises(ValueError, match="training injections"):
         compare_models.main(options)
@@ -558,7 +584,8 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
         compare_models.main([*options, "--trigger_fraction", "1", "--replay_dir", str(joint), "--outdir", str(loaded)])
     compare_models.main([*options, "--replay_dir", str(joint), "--outdir", str(loaded)])
     first, second = [json.loads((p / "waveforms.json").read_text())["models"] for p in (joint, loaded)]
-    for name in (k for k in first if k.endswith("_joint_7")):
+    for variant in WaveformCNN.variants:
+        name = f"{variant}_joint_7"
         assert np.isfinite(first[name]["loss"]).all()
         assert first[name]["scores"] == second[name]["scores"]
 

@@ -131,23 +131,41 @@ noise can bias this [noisy target](https://proceedings.mlr.press/v80/lehtinen18a
 
 ### Measured glitch phase
 
-Use the broad joint training recipe with `--noise_pair --natural_phase` and
-`--waveform_models real cartesian complex split radial mask blind`. Keep merger
-phases random. Omit `--natural_phase` to rotate each real trigger and its paired
-background together. Repeat with `--trigger_fraction 0.125` to reuse a subset
-of measured triggers at fixed updates. Each seed samples whole training groups
-by detector, class and initial power above or below two. Synthetic mixtures,
-off-centre noise for them and the merger bank stay fixed. Match flags on replay.
+Compare waveform recovery and merger preservation in a single detector.
+Use the validation injections above and generate a separate training bank
+covering the original, lighter and heavier binary populations.
 
-`cartesian` removes biases from `real`. Both mix the two quadratures freely.
-`split` uses complex filters with separate SiLU gates on each quadrature.
-`complex` ties weights with a radial gate. The same gate with free paired
-filters (`radial`) implements Wz + V conj(z). The last two controls see only
-magnitude. `blind` predicts complex spectra directly and `mask` attaches the
-observed phase to predicted amplitudes. For a frozen sensitivity check, pass
-the same unit phasors as `rotation` to both paired forwards. Draw eight common
-and eight independent per-bin rotations per event (Torch seed 926). Undo
-the rotation on both predictions before tapering. Skip this probe for `blind`.
+```sh
+python -m scripts.simulate_mergers train broad-training.npz --broad
+python scripts/compare_models.py --device cuda --outdir runs/natural-phase \
+  --waveform_seeds 123 124 125 126 127 --sgd_epochs 24 --train_batch_size 128 \
+  --train_injections broad-training.npz --injections validation.npz \
+  --joint_weight 1 --noise_pair --natural_phase \
+  --waveform_models real cartesian complex split radial mask blind
+```
+
+| Model | How it uses phase |
+| --- | --- |
+| `real` | Real filters mix both quadratures freely, with biases |
+| `cartesian` | Same real filters without biases |
+| `split` | Complex filters couple the quadratures, then apply SiLU to each separately |
+| `complex` | Complex filters with a shared magnitude gate preserve common rotations |
+| `radial` | Free paired real filters implement Wz + V conj(z) with the same magnitude gate |
+| `mask` | Predict amplitudes from magnitudes, then attach the observed phase |
+| `blind` | Predict complex spectra from magnitudes alone |
+
+Keep merger phases random. Omit `--natural_phase` to rotate each real trigger
+and its paired background together. Use `--trigger_fraction 0.125` to reduce
+the number of real triggers at fixed updates. Each seed samples whole groups
+by detector, class and initial power relative to two. Synthetic examples and
+the merger bank stay fixed. Use a fresh output directory for each run.
+To replay, replace `--train_injections broad-training.npz` with
+`--replay_dir runs/natural-phase` and keep the other model and sampling flags.
+
+To probe frozen models, pass the same unit phasors as `rotation` to both
+paired calls. Draw eight common and eight independent per-bin rotations per
+event (Torch seed 926). `WaveformCNN` undoes the rotation on both predictions
+before tapering. Skip this probe for `blind`.
 
 For a matched comparison, use triggers with initial central power P above two.
 Let Q be power after full subtraction and F the power of the predicted glitch.
@@ -161,7 +179,7 @@ held-out group. Repeat at 80% to check sensitivity to unreachable targets.
 
 ### Single-detector phase evolution
 
-Train and replay the joint models with `--phase_evolution curvature` and
+Train and replay the joint models except `mask` and `blind` with `--phase_evolution curvature` and
 `--phase_evolution magnitude` in separate directories. Each adds two channels
 to the original strain. For neighbours one or three bins away, multiply
 their values after scaling each z by 1/√(1+|z|²). Multiply that product by
@@ -217,10 +235,6 @@ describe averages. Inspect achieved values and individual losses.
 For new injections on the same events, repeat the replay in a fresh directory
 with `--match_reference runs/reference/waveforms.json` to keep those fractions
 fixed. The command verifies event order, identity and checkpoint hashes.
-
-Use `--waveform_models radial` to train or replay a real CNN with paired
-magnitude gates and bias-free real filters. It shares the complex model's
-activation while relaxing the constraints on real and imaginary mixing.
 
 ### Real glitch benchmark
 

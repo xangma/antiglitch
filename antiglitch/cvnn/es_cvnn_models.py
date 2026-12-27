@@ -1010,35 +1010,65 @@ class GlitchParamEncoder(nn.Module):
         return out
 
 
+def _phase_activation(z: torch.Tensor, *, radial: bool) -> torch.Tensor:
+    """Gate paired quadratures by their shared magnitude or apply SiLU per component."""
+    if not radial:
+        return torch.complex(F.silu(z.real), F.silu(z.imag)) if z.is_complex() else F.silu(z)
+    if z.is_complex():
+        return z * torch.sigmoid(z.abs())
+    # Free real filters store all real channels before their imaginary partners.
+    magnitude = torch.linalg.vector_norm(z.unflatten(1, (2, -1)), dim=1)
+    return z * magnitude.sigmoid().repeat(1, 2, 1)
+
+
 class WaveformCNN(nn.Module):
     """Predict a glitch directly, as a correction, or jointly with a merger."""
 
     variants = ("real", "complex", "radial", "cartesian", "split", "mask", "blind")
 
-    def __init__(self, *, correction: bool, joint: bool = False, evolution: str | None = None,
-                 variant: str | None = None, complex_conv: bool = False, radial: bool = False):
-        super().__init__()
-        if (radial and complex_conv) or (variant and (radial or complex_conv)):
+    @staticmethod
+    def variant_from_flags(complex_conv: bool, radial: bool) -> str:
+        """Translate the flags used by older callers and saved checkpoints."""
+        if complex_conv and radial:
             raise ValueError("Choose one waveform variant")
-        self.variant = variant or ("complex" if complex_conv else "radial" if radial else "real")
-        if self.variant not in self.variants:
-            raise ValueError("Unknown waveform variant")
-        self.magnitude_only = self.variant in ("mask", "blind")
-        if self.magnitude_only and (not joint or evolution):
-            raise ValueError("Magnitude-only inputs require joint estimation without phase features")
+        if complex_conv:
+            return "complex"
+        return "radial" if radial else "real"
+
+    @classmethod
+    def validate_variant(cls, variant: str, *, joint: bool, evolution: str | None) -> None:
+        if variant not in cls.variants:
+            raise ValueError(f"Unknown waveform variant: {variant}")
         if evolution is not None and (not joint or evolution not in ("curvature", "magnitude")):
             raise ValueError("Phase features require a joint model and curvature or magnitude")
-        self.evolution = evolution
+        if variant in ("mask", "blind") and (not joint or evolution):
+            raise ValueError("Magnitude-only inputs require joint estimation without phase features")
+
+    def __init__(
+        self, *, correction: bool, joint: bool = False, evolution: str | None = None,
+        variant: str | None = None, complex_conv: bool = False, radial: bool = False,
+    ):
+        super().__init__()
+        if variant is None:
+            variant = self.variant_from_flags(complex_conv, radial)
+        elif radial or complex_conv:
+            raise ValueError("Choose one waveform variant")
+        self.validate_variant(variant, joint=joint, evolution=evolution)
         if joint and correction:
             raise ValueError("Joint estimation uses measured strain alone")
+
+        self.variant = variant
+        self.radial = variant == "radial"
+        self.complex_conv = variant in ("complex", "split")
+        self.magnitude_only = variant in ("mask", "blind")
+        self.evolution = evolution
+        self.correction = correction
         self.joint = joint
         if joint:
             # Zero time is at index 0. Keep ±96 samples and taper smoothly to zero at ±256.
             lag = torch.arange(-512, 512).roll(512).abs()
             self.register_buffer("taper", torch.sin((256 - lag).div(160).clamp(0, 1) * (math.pi / 2)).square())
-        self.radial = self.variant == "radial"
-        self.complex_conv = self.variant in ("complex", "split")
-        self.correction = correction
+
         width, channels, dtype = (17, 1, torch.complex64) if self.complex_conv else (24, 2, torch.float32)
         inputs = 1 if self.magnitude_only else channels * (3 if evolution else 1 + correction)
         outputs = 2 if self.variant == "mask" else channels * (1 + joint)
@@ -1057,39 +1087,35 @@ class WaveformCNN(nn.Module):
             channels.append(pair * z.conj() if self.evolution == "curvature" else pair.abs() * z)
         return torch.cat(channels, 1)
 
+    def _predict_spectrum(self, spectrum):
+        """Map interior frequency bins to one complex spectrum per head."""
+        z = self._phase_channels(spectrum) if self.evolution else spectrum
+        if self.magnitude_only:
+            z = z.abs()
+        elif not self.complex_conv:
+            z = torch.cat((z.real, z.imag), 1)
+
+        radial_gate = self.variant in ("complex", "radial")
+        for layer in self.layers[:-1]:
+            z = _phase_activation(layer(z), radial=radial_gate)
+        z = self.layers[-1](z)
+        if self.variant == "mask":
+            return z.abs() * spectrum.sgn()
+        return z if self.complex_conv else torch.complex(*z.chunk(2, dim=1))
+
     def forward(self, data, fit=None, *, components=False, rotation=None):
         if components and not self.joint:
             raise ValueError("Only joint estimation returns both components")
         if self.correction and fit is None:
             raise ValueError("A correction requires an analytic fit")
-        z = torch.stack((data, fit), 1) if self.correction else data[:, None]
-        z = z[..., 1:-1]
-        if rotation is not None:
-            z = z * rotation[:, None, 1:-1]
-        if self.evolution:
-            z = self._phase_channels(z)
-        if self.magnitude_only:
-            phase = z.sgn()
-            z = z.abs()
-        elif not self.complex_conv:
-            z = torch.cat((z.real, z.imag), 1)
-        for layer in self.layers[:-1]:
-            z = layer(z)
-            if self.radial:
-                magnitude = torch.linalg.vector_norm(z.unflatten(1, (2, -1)), dim=1)
-                z = z * magnitude.sigmoid().repeat(1, 2, 1)
-            elif self.variant == "split":
-                z = torch.complex(F.silu(z.real), F.silu(z.imag))
-            else:
-                z = z * torch.sigmoid(z.abs()) if self.complex_conv else F.silu(z)
-        z = self.layers[-1](z)
-        if self.variant == "mask":
-            z = z.abs() * phase
-        elif not self.complex_conv:
-            z = torch.complex(*z.chunk(2, dim=1))
-        if rotation is not None:
-            # Restore the original coordinates before the fixed time-domain taper.
-            z = z * rotation[:, None, 1:-1].conj()
+        inputs = torch.stack((data, fit), 1) if self.correction else data[:, None]
+        spectrum = inputs[..., 1:-1]
+        if rotation is None:
+            z = self._predict_spectrum(spectrum)
+        else:
+            # Undo the probe on both heads before the fixed time-domain taper.
+            phase = rotation[:, None, 1:-1]
+            z = self._predict_spectrum(spectrum * phase) * phase.conj()
         if self.joint:
             # A complex transform of positive frequencies preserves common phase rotations.
             pulse = torch.fft.ifft(F.pad(z[:, 0], (1, 0)), n=1024)
@@ -1148,13 +1174,7 @@ class PhaseBenchmarkCNN(nn.Module):
         elif self.variant == "phase_time":
             z = torch.fft.irfft(z, norm="ortho")
         for conv in self.layers:
-            z = conv(z)
-            if self.equivariant:
-                z = z * torch.sigmoid(z.abs())
-            elif self.complex_conv:
-                z = torch.complex(F.silu(z.real), F.silu(z.imag))
-            else:
-                z = F.silu(z)
+            z = _phase_activation(conv(z), radial=self.equivariant)
 
         def pool(t):
             return F.adaptive_avg_pool1d(t, 8).flatten(1)
