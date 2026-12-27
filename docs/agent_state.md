@@ -69,13 +69,13 @@ Verified exit, hashes, CPU replay, noise diagnostics and class/strength comparis
 
 ## Inspiral context
 
-Protect mergers on loud triggers (original power > 2). Reuse `simulate` in
-`scripts/simulate_mergers.py` and the FFT in `antiglitch/utils.py` for a
-disjoint one-second lead and a local crop with the same physical scaling.
-Keep `WaveformCNN` frozen during replay to isolate the effect of context.
-Compare the README replay modes via `merger_context` in `scripts/eval_static.py`
-and `_compare_waveforms` in `scripts/compare_models.py`. Checked phase, guard
-and replay in `tests/es/test_compare_models.py`, deterministic parity and Ruff
-E9/F. Verified both training populations and all replay modes by hash and CPU
-replay. Excess low-frequency power on training backgrounds motivated adaptive
-weighting in `predict_merger`. Replay the same weights. Reserve calibration and test.
+Protect mergers on loud triggers (initial power > 2). Reused `simulate` in
+`scripts/simulate_mergers.py` and `antiglitch/utils.py` for disjoint windows.
+Training noise motivated adaptive weighting in `scripts/eval_static.py`.
+Ran the README joint comparison with noise pairs, with and without broad
+training. Replayed frozen models in all three modes using the broad bank.
+Checked `tests/es/test_compare_models.py`, parity, Ruff E9/F, hashes and CPU
+replay. Repeat at norm 12 with seeds 20270101–20270108 alternating original
+and heavy masses. Average draws per trigger before paired resampling.
+Next, check projected amplitude with independent detector information.
+Keep calibration and test reserved.
