@@ -84,8 +84,13 @@ Extend `WaveformCNN` in `antiglitch/cvnn/es_cvnn_models.py` to isolate phase
 curvature with a magnitude control. Keep `_joint_loss` in `scripts/compare_models.py`
 fixed. Reuse `fit_bank` in `scripts/eval_static.py` for a joint Bayesian baseline.
 Checked linear phase, chirps, silence and gradients with joint and reconstruction
-pytest cases in `tests/es/test_compare_models.py` and Ruff E9/F. Repeat the broad
-noise-pair training with both README controls. Reserve calibration and test.
+pytest cases in `tests/es/test_compare_models.py` and Ruff E9/F. Repeated broad
+noise-pair training for both README feature choices and replayed the original.
 Compared `_joint_mean` with a direct covariance solve and verified the CLI
-with the comparison and parity suites. Compare both Bayesian models on
-identical crops. Score loud triggers by mass, plus background removal.
+with the comparison and parity suites. Ran both Bayesian fits on the same
+validation crops using the broad training bank. Verified hashes, CPU replay,
+background removal and the repeated mass comparisons above. For matched
+power, solve the residual quadratic on the other loud groups for the smallest
+fraction reaching mean joint Bayesian residual power, capped at one. Refit
+within paired bootstrap draws. Next, investigate glitch shape errors on Koi
+Fish before model selection. Reserve calibration and test.
