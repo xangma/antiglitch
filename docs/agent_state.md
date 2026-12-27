@@ -19,8 +19,7 @@ glitches and measure how subtraction affects overlapping signals.
 - Average single and double errors equally per event. For paired intervals,
   resample both training seeds and event groups with replacement using shared
   draws across methods. Use 20,000 draws and the 2.5th and 97.5th percentiles.
-  Check broader signal families before using the reserved calibration and test
-  partitions.
+  Reserve calibration and final testing for frozen model choices.
 
 ## Matching signal preservation
 
@@ -35,3 +34,12 @@ Run the README replay on the original validation injections first. Keep the
 resulting fractions fixed for new mergers and report the achieved response.
 Checked the comparison, parity, transformer and loader suites with pytest,
 Ruff E9/F and the simulator with lighter and heavier binary masses.
+
+Ran the README comparison with mixed training for the radial control. Replayed
+all three architectures on validation. For transfer, call `simulate` with seeds
+20261229–20261231 for the original, lighter (12–20 and 8–12 solar masses) and
+heavier (65–95 and 25–45) populations. Scale each spectrum by 0.5, 1 and 2.
+Used `--match_reference` for all nine cases and checked explicit subtraction on
+CPU for the first seed. Refit strengths within each paired bootstrap draw,
+excluding all copies of the held-out group. Next, evaluate preservation across
+signal strengths during training before considering a final model.
