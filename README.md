@@ -145,8 +145,19 @@ off-centre noise for them and the merger bank stay fixed. Match flags on replay.
 filters (`radial`) implements Wz + V conj(z). The last two controls see only
 magnitude. `blind` predicts complex spectra directly and `mask` attaches the
 observed phase to predicted amplitudes. For a frozen sensitivity check, pass
-unit phasors as `rotation` to both paired forwards. This rotates inputs and
-undoes the rotation on both predictions before tapering.
+the same unit phasors as `rotation` to both paired forwards. Draw eight common
+and eight independent per-bin rotations per event (Torch seed 926). Undo
+the rotation on both predictions before tapering. Skip this probe for `blind`.
+
+For a matched comparison, use triggers with initial central power P above two.
+Let Q be power after full subtraction and F the power of the predicted glitch.
+At fraction a, residual power is (1−a)P + aQ − a(1−a)F. For each seed choose
+the smallest a in [0,1] removing 90% of mean P−1 on the other loud groups.
+If unreachable, flag the miss and minimise residual power on those groups.
+Apply a to both members of the held-out pair. Average injections per trigger
+by mass range, then resample groups and seeds together across models. Refit
+a in each of 20,000 resamples (NumPy seed 723), excluding every copy of the
+held-out group. Repeat at 80% to check sensitivity to unreachable targets.
 
 ### Single-detector phase evolution
 

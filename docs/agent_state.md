@@ -102,5 +102,8 @@ Extended `WaveformCNN` in `antiglitch/cvnn/es_cvnn_models.py` and `_train_wavefo
 in `scripts/compare_models.py`. Kept `waveform_examples` in `scripts/eval_static.py`
 fixed for paired comparisons. Reused radial as the widely linear control.
 Checked `tests/es/test_compare_models.py`, deterministic parity and Ruff E9/F.
-Next run the README phase controls with broad training and the repeated
-validation draws above, then verify replay and matched removal.
+Ran the README phase controls with broad training. Checked random draws
+across training settings and checked the matched power formula in README.md
+against independent numerical roots. Verified CUDA exits, hashes, paired CPU
+replay and common versus per-bin rotations. Compared the repeated validation
+draws above at matched removal. Keep calibration and test reserved.
