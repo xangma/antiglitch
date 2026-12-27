@@ -50,8 +50,9 @@ def archive_power(path, ids, data, freqs, inv, *, normalized):
 def fit_bank(data, freqs, inv, method="analytic"):
     """Fit a whitened lognormal or analytic sine-Gaussian within ±10 ms."""
     if method in ("wavelet", "wavelet_bayes"):
-        centre, q = torch.cartesian_prod(torch.logspace(np.log10(40), 3, 16, device=data.device),
-                                        torch.linspace(3, 12, 6, device=data.device)).T
+        # Loud events can have nearly tied log weights of order 100,000.
+        centre, q = torch.cartesian_prod(torch.logspace(np.log10(40), 3, 16, dtype=torch.float64),
+                                        torch.linspace(3, 12, 6, dtype=torch.float64)).T.to(data.device)
         bank = torch.exp(-((freqs / centre[:, None] - 1) * q[:, None] / 2).square())
     elif method in ("analytic", "refined"):
         f0, gamma = torch.cartesian_prod(
@@ -79,7 +80,7 @@ def fit_bank(data, freqs, inv, method="analytic"):
         probs = torch.nn.functional.pad(logits, (0, 1)).softmax(1)[:, :-1].view_as(z)
         coeff = torch.zeros_like(corr)
         coeff[..., shifts] = shrink * probs * z / norm
-        return (unit * torch.fft.fft(coeff)[..., :len(freqs)]).sum(1)
+        return (unit * torch.fft.fft(coeff)[..., :len(freqs)]).sum(1).to(data)
     peak, idx = corr[..., shifts].abs().max(-1)
     score = peak.square() / energy.clamp_min(1e-12)
     best = score.argmax(-1)
@@ -88,7 +89,7 @@ def fit_bank(data, freqs, inv, method="analytic"):
     if method == "refined":
         return _refine(data, freqs, inv, torch.stack((f0[best], gamma[best], delay), dim=1))
     template = unit[rows, best] * torch.exp(-2j * torch.pi * delay[:, None] * freqs)
-    return template * project_complex_amplitude(data, template)[:, None]
+    return (template * project_complex_amplitude(data, template)[:, None]).to(data)
 
 
 def _refine(data, freqs, inv, start):

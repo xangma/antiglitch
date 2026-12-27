@@ -47,9 +47,11 @@ signal strengths during training before considering a final model.
 ## Real glitches
 
 Compare frozen models with archived and refitted estimators on validation.
-Reuse `fit_bank` and `torch_fglitch_from_sample` in `scripts/eval_static.py`
-and `_compare_waveforms` in `scripts/compare_models.py` for shared inputs
-and injection checks. Use the README real benchmark with a fresh output path.
-Checked waveform replay, off-grid fits, time centering and catalogue validation
-with pytest in `tests/es/test_compare_models.py` and Ruff E9/F. Resolve archive
-mismatches before expanding the paired sample. Keep the final split reserved.
+Reused `fit_bank` and `torch_fglitch_from_sample` in `scripts/eval_static.py`
+with `_compare_waveforms` in `scripts/compare_models.py` for shared inputs.
+Ran pytest on the comparison and parity tests, Ruff E9/F and the README replay.
+Use double precision for wavelet weights after checking CPU and GPU agreement.
+Repeat with merger seed 20261229. For real triggers estimate the fraction a
+as in distortion10 using reference `distortion` in place of `overlap_distortion`.
+Score (1−a) P_input + a P_clean − a(1−a) P_fit using `power512` and `fit_power512`.
+Resolve archive mismatches before expanding the sample. Reserve the final split.
