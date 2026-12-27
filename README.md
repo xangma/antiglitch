@@ -142,8 +142,10 @@ For real triggers only, use 30–255 Hz from one second ending 15.625 ms
 before the 125 ms crop. Each simulated inspiral and crop share one scale.
 Average training-template continuations using complex Gaussian amplitude
 marginalisation (RMS local norm 12), with equal prior odds for noise alone.
-This approximates whitened bins as independent. The same estimate h guides
-every method. Clean as x − G(x − h). Compare gain, distortion and power,
+Weight each bin by inverse mean whitened power over nine adjacent bins,
+flooring power at one for each observation. This approximate likelihood
+also downweights strong signals. Clean as x − G(x − h) for each estimator G
+with the same predicted merger h. Compare gain, distortion and power,
 including `injected_power512` after removing the known injection from the
 cleaned observation. Synthetic overlap scores still use local data alone.
 

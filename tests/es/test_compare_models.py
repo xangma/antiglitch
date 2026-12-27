@@ -397,13 +397,15 @@ def test_inspiral_context():
     np.testing.assert_array_equal(before, inspiral_fd(strain, 16384))
     with pytest.raises(ValueError, match="pre-trigger"):
         inspiral_fd(strain, 512)
-    lead = torch.tensor([[10j]])
+    lead = torch.full((1, 100), 1j)
     crop = torch.tensor([[6+6j]])
-    observations = torch.stack((lead * 0, lead, 1j * lead))
-    pred = predict_merger(observations, lead, crop, torch.ones(1, 1), torch.ones(1, 1))
+    observations = torch.stack((lead * 0, lead, 1j * lead, lead * 0))
+    observations[3, 0, 0] = 1e6
+    pred = predict_merger(observations, lead, crop, torch.ones_like(lead.real), torch.ones(1, 1))
     torch.testing.assert_close(pred[0], torch.zeros_like(crop))
     torch.testing.assert_close(pred[1], crop * (100/101))
     torch.testing.assert_close(pred[2], 1j * pred[1])
+    assert pred[3].abs().max() < 1e-6
 
 
 def test_waveform_comparison(tmp_path, raw_catalogue):

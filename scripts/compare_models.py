@@ -585,8 +585,8 @@ def _compare_waveforms(args, outdir):
         report["sources"] = ds.test_ids.tolist()
     if args.context_bank:
         gain, distortion = signal_response(*context, signal)
-        report.update(context_sha256=context_hash, context_gain=gain.tolist(), context_error=distortion.tolist(),
-                      context_null_power=central_power(context[0]).tolist())
+        report.update(context_sha256=context_hash, context_weighting="power9", context_gain=gain.tolist(),
+                      context_error=distortion.tolist(), context_null_power=central_power(context[0]).tolist())
     if args.real_benchmark:
         report["archive"] = {}
         for name in ("mle", "v3"):
@@ -598,7 +598,7 @@ def _compare_waveforms(args, outdir):
     frozen = None
     if args.match_reference:
         frozen = json.loads(Path(args.match_reference).read_text())
-        if (frozen.get("context_sha256") != context_hash or
+        if (any(frozen.get(k) != report.get(k) for k in ("context_sha256", "context_weighting")) or
                 frozen["options"].get("shuffle_context", False) != args.shuffle_context):
             raise ValueError("Matching reference must use the same inspiral context")
         if any(frozen[k] != report[k] for k in ("manifest_hash", "split", "events", "groups")):

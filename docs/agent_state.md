@@ -76,5 +76,6 @@ Keep `WaveformCNN` frozen during replay to isolate the effect of context.
 Compare the README replay modes via `merger_context` in `scripts/eval_static.py`
 and `_compare_waveforms` in `scripts/compare_models.py`. Checked phase, guard
 and replay in `tests/es/test_compare_models.py`, deterministic parity and Ruff
-E9/F. Run both training populations with the same seed order, then compare
-the three replay modes on fresh mergers. Reserve calibration and test.
+E9/F. Verified both training populations and all replay modes by hash and CPU
+replay. Excess low-frequency power on training backgrounds motivated adaptive
+weighting in `predict_merger`. Replay the same weights. Reserve calibration and test.

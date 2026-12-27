@@ -193,9 +193,11 @@ def predict_merger(observed, lead, crop, lead_weight, crop_weight):
     precision = (crop_weight.square() @ crop.abs().square().T) / 72
     if not (torch.isfinite(precision) & (precision > 0)).all():
         raise ValueError("Each merger template needs positive local energy")
-    total = precision + lead_weight.square() @ lead.abs().square().T
-    correlation = (observed * lead_weight) @ lead.conj().T
-    # Unit complex noise, equal prior odds of noise vs one uniformly selected template.
+    # Estimate excess power separately for each observation, including each injection.
+    power = torch.nn.functional.avg_pool1d(observed.abs().square(), 9, stride=1, padding=4, count_include_pad=False)
+    inv_var = power.clamp_min(1).reciprocal()
+    total = precision + (lead_weight.square() * inv_var) @ lead.abs().square().T
+    correlation = (observed * lead_weight * inv_var) @ lead.conj().T
     logits = correlation.abs().square() / total + (precision / total).log() - np.log(len(lead))
     prob = torch.nn.functional.pad(logits, (0, 1)).softmax(-1)[..., :-1]
     return ((prob * correlation / total) @ crop) * crop_weight
