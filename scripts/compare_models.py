@@ -106,6 +106,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
     ap.add_argument("--joint_weight", type=float, help="Joint glitch and merger heads with this paired distortion penalty")
     ap.add_argument("--noise_pair", action="store_true", help="Train the joint glitch head with off-centre noise pairs")
+    ap.add_argument("--context_bank", help="Predict real-trigger mergers from earlier strain using training templates")
+    ap.add_argument("--shuffle_context", action="store_true", help="Rotate merger predictions between validation events")
     ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
     ap.add_argument("--real_benchmark", action="store_true", help="Replay archived fits and refit conventional controls")
     ap.add_argument("--waveform_models", nargs="+", choices=("real", "complex", "radial"))
@@ -508,7 +510,7 @@ def _compare_waveforms(args, outdir):
     """Train for a fixed budget. Only evaluate the final weights on validation."""
     import torch
     from scripts.eval_static import (
-        archive_power, bank_estimate, central_power, load_injections, signal_response, waveform_examples,
+        archive_power, bank_estimate, central_power, load_injections, merger_context, signal_response, waveform_examples,
     )
     from antiglitch.cvnn.es.loaders import make_dataloaders
     from antiglitch.cvnn.es_cvnn_models import WaveformCNN
@@ -565,6 +567,15 @@ def _compare_waveforms(args, outdir):
         signal = injections(args.injections, ds, inv)
         repeated = signal.repeat(4, 1)
         data.extend((real + signal, data[0] + repeated))
+    context_hash = None
+    if args.context_bank:
+        context_hash = sha256(Path(args.context_bank).read_bytes()).hexdigest()
+        context = merger_context(ds, train.dataset.event_ids, args.context_bank, args.injections, inv[:n])
+        if args.shuffle_context:
+            if n < 2 or np.any(ds.group_ids == np.roll(ds.group_ids, 1)):
+                raise ValueError("Shuffled context must come from another validation group")
+            context = context.roll(1, dims=1)
+        data[3], data[4] = real - context[0], real + signal - context[1]
     observed = torch.cat(data)
     weights = inv[:n].repeat(len(observed)//n, 1)
     base = bank_estimate(observed, freqs, weights)
@@ -572,6 +583,10 @@ def _compare_waveforms(args, outdir):
                   groups=ds.group_ids.tolist(), options=vars(args), models={})
     if args.real_benchmark or joint:
         report["sources"] = ds.test_ids.tolist()
+    if args.context_bank:
+        gain, distortion = signal_response(*context, signal)
+        report.update(context_sha256=context_hash, context_gain=gain.tolist(), context_error=distortion.tolist(),
+                      context_null_power=central_power(context[0]).tolist())
     if args.real_benchmark:
         report["archive"] = {}
         for name in ("mle", "v3"):
@@ -583,6 +598,9 @@ def _compare_waveforms(args, outdir):
     frozen = None
     if args.match_reference:
         frozen = json.loads(Path(args.match_reference).read_text())
+        if (frozen.get("context_sha256") != context_hash or
+                frozen["options"].get("shuffle_context", False) != args.shuffle_context):
+            raise ValueError("Matching reference must use the same inspiral context")
         if any(frozen[k] != report[k] for k in ("manifest_hash", "split", "events", "groups")):
             raise ValueError("Matching reference must use the same ordered validation groups")
         if args.real_benchmark and "archive" not in frozen:
@@ -605,6 +623,7 @@ def _compare_waveforms(args, outdir):
             metrics.update(power512=central_power(raw - centre), fit_power512=central_power(centre))
         if args.injections:
             metrics["gain"], metrics["distortion"] = signal_response(clean, real + signal - injected[0], signal)
+            metrics["injected_power512"] = central_power(raw - injected[0])
             gain, distortion = signal_response(data[0] - estimates, data[-1] - injected[1], repeated)
             metrics["overlap"] = (energy(injected[1] - truth) / energy(truth)).view(4, n).mean(0)
             metrics["overlap_power"] = (energy(injected[1]) / energy(truth)).view(4, n).mean(0)
@@ -661,6 +680,10 @@ def _compare_waveforms(args, outdir):
 
 def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
+    if args.shuffle_context and not args.context_bank:
+        raise ValueError("Shuffling requires a context bank")
+    if args.context_bank and not (args.replay_dir and args.injections and args.joint_weight is not None):
+        raise ValueError("Inspiral context requires joint replay with validation injections")
     if args.noise_pair and args.joint_weight is None:
         raise ValueError("--noise_pair requires --joint_weight")
     if args.real_benchmark and not args.replay_dir:

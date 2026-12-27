@@ -65,4 +65,16 @@ validation mergers, checked scores and waveform examples on CPU and refit
 matched strengths within bootstrap draws. Calibration and test remain reserved.
 Reused `waveform_examples` in `_joint_loss` for noisy targets. Ran comparison
 and parity pytest suites and Ruff E9/F. Submitted the same run with `--noise_pair`.
-Check exit and noise diagnostics. Compare by class and original power (P > 2).
+Verified exit, hashes, CPU replay, noise diagnostics and class/strength comparisons.
+
+## Inspiral context
+
+Protect mergers on loud triggers (original power > 2). Reuse `simulate` in
+`scripts/simulate_mergers.py` and the FFT in `antiglitch/utils.py` for a
+disjoint one-second lead and a local crop with the same physical scaling.
+Keep `WaveformCNN` frozen during replay to isolate the effect of context.
+Compare the README replay modes via `merger_context` in `scripts/eval_static.py`
+and `_compare_waveforms` in `scripts/compare_models.py`. Checked phase, guard
+and replay in `tests/es/test_compare_models.py`, deterministic parity and Ruff
+E9/F. Run both training populations with the same seed order, then compare
+the three replay modes on fresh mergers. Reserve calibration and test.

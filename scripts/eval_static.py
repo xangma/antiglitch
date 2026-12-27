@@ -174,14 +174,52 @@ def signal_response(cleaned, cleaned_injected, signal):
     return gain, distortion
 
 
-def load_injections(path, ids):
+def load_injections(path, ids, *, lead=False):
+    field, bins = ("lead_fd", 226) if lead else ("strain_fd", 513)
     with np.load(path, allow_pickle=False) as archive:
-        signal = archive["strain_fd"]
-        if not np.array_equal(archive["event_ids"], ids) or signal.shape != (len(ids), 513):
-            raise ValueError("Expected one ordered 513-bin spectrum per event")
+        if field not in archive or not np.array_equal(archive["event_ids"], ids):
+            raise ValueError(f"Expected ordered event IDs and {field} in {path}")
+        signal = archive[field]
+        if signal.shape != (len(ids), bins):
+            raise ValueError(f"Expected one ordered {bins}-bin spectrum per event")
         if not np.iscomplexobj(signal) or not np.isfinite(signal).all():
             raise ValueError("Injection spectra must be complex and finite")
         return torch.as_tensor(signal, dtype=torch.complex64)
+
+
+def predict_merger(observed, lead, crop, lead_weight, crop_weight):
+    """Average the complex continuations of training templates, including a noise-only hypothesis."""
+    # Set the circular Gaussian amplitude prior to RMS local time-domain norm 12.
+    precision = (crop_weight.square() @ crop.abs().square().T) / 72
+    if not (torch.isfinite(precision) & (precision > 0)).all():
+        raise ValueError("Each merger template needs positive local energy")
+    total = precision + lead_weight.square() @ lead.abs().square().T
+    correlation = (observed * lead_weight) @ lead.conj().T
+    # Unit complex noise, equal prior odds of noise vs one uniformly selected template.
+    logits = correlation.abs().square() / total + (precision / total).log() - np.log(len(lead))
+    prob = torch.nn.functional.pad(logits, (0, 1)).softmax(-1)[..., :-1]
+    return ((prob * correlation / total) @ crop) * crop_weight
+
+
+def merger_context(dataset, train_ids, bank, injections, inv):
+    """Predict the local signal using only earlier detector data for each paired observation."""
+    from antiglitch.utils import downsample_invasd, inspiral_fd, inverse_asd
+
+    strain, weights = [], []
+    for i, k, n in dataset.test_ids.tolist():
+        with np.load(dataset.glitches[i][k][n]["npz_path"], allow_pickle=False) as snippet:
+            data = snippet["data"]
+            strain.append(inspiral_fd(data, len(data)//2))
+            weights.append(downsample_invasd(inverse_asd(snippet["psd"]), 8192)[30:256])
+    # Orthonormal FFT filter lengths in extract_glitch (32768), lead (8192) and crop (1024).
+    weight = torch.as_tensor(np.stack(weights), dtype=torch.float32, device=inv.device)
+    noise = torch.as_tensor(np.stack(strain), dtype=torch.complex64, device=inv.device) * (weight / 2)
+    weight = weight * np.sqrt(8)
+    added = load_injections(injections, dataset.event_ids, lead=True).to(inv.device) * weight
+    lead = load_injections(bank, train_ids, lead=True).to(inv.device)
+    crop = load_injections(bank, train_ids).to(inv.device)
+    crop[:, [0, -1]] = 0
+    return predict_merger(torch.stack((noise, noise + added)), lead, crop, weight, inv)
 
 
 @torch.no_grad()

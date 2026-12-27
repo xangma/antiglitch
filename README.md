@@ -129,6 +129,24 @@ two noise windows are exchangeable given the glitch, their difference has
 zero conditional mean given the sum. Trigger selection and changing detector
 noise can bias this [noisy target](https://proceedings.mlr.press/v80/lehtinen18a.html).
 
+### Predicting the merger from earlier strain
+
+Regenerate both injection archives above. Add `--broad` to the training
+simulation to alternate the original, lighter and heavier populations.
+Use that training archive for joint training. Replay frozen weights without
+context, with `--context_bank training.npz`, and with that flag plus
+`--shuffle_context` in separate directories. The last control shifts both
+predictions together by one validation event. Match the flags for each replay.
+
+For real triggers only, use 30–255 Hz from one second ending 15.625 ms
+before the 125 ms crop. Each simulated inspiral and crop share one scale.
+Average training-template continuations using complex Gaussian amplitude
+marginalisation (RMS local norm 12), with equal prior odds for noise alone.
+This approximates whitened bins as independent. The same estimate h guides
+every method. Clean as x − G(x − h). Compare gain, distortion and power,
+including `injected_power512` after removing the known injection from the
+cleaned observation. Synthetic overlap scores still use local data alone.
+
 ### Comparing at the same signal preservation
 
 Replay a training directory with its original seeds and a fresh output path.

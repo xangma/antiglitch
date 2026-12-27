@@ -23,6 +23,16 @@ def to_fd(data):
     """Convert to frequency domain with t=0 in center"""
     return rfft(np.roll(data, -len(data)//2))
 
+def inspiral_fd(data, centre):
+    """One second before the local crop, with a 128-sample guard against overlap."""
+    end = centre - 512 - 128
+    if end < 8192 or end > len(data):
+        raise ValueError("Missing pre-trigger strain")
+    window = sig.windows.tukey(8192, 0.125)
+    window = window**2 * (3 - 2*window)
+    return rfft(data[end-8192:end] * window)[30:256]
+
+
 def inverse_asd(psd):
     """Inverse ASD on the 1 Hz grid up to the 8192 Hz stream's Nyquist."""
     psd = np.asarray(psd)[:4097]

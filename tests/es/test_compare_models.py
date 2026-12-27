@@ -385,6 +385,27 @@ def test_real_benchmark(tmp_path):
     assert archive_power(path, ids, x*2, f, inv, normalized=True) == [None]
 
 
+def test_inspiral_context():
+    import numpy as np
+    import torch
+    from antiglitch.utils import inspiral_fd
+    from scripts.eval_static import predict_merger
+
+    strain = np.random.default_rng(0).normal(size=32768)
+    before = inspiral_fd(strain, 16384)
+    strain[16384-640:] = 1e8
+    np.testing.assert_array_equal(before, inspiral_fd(strain, 16384))
+    with pytest.raises(ValueError, match="pre-trigger"):
+        inspiral_fd(strain, 512)
+    lead = torch.tensor([[10j]])
+    crop = torch.tensor([[6+6j]])
+    observations = torch.stack((lead * 0, lead, 1j * lead))
+    pred = predict_merger(observations, lead, crop, torch.ones(1, 1), torch.ones(1, 1))
+    torch.testing.assert_close(pred[0], torch.zeros_like(crop))
+    torch.testing.assert_close(pred[1], crop * (100/101))
+    torch.testing.assert_close(pred[2], 1j * pred[1])
+
+
 def test_waveform_comparison(tmp_path, raw_catalogue):
     import numpy as np
     import torch
@@ -459,6 +480,18 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
     for name in ("complex_joint_7", "radial_joint_7", "real_joint_7"):
         assert np.isfinite(first[name]["loss"]).all()
         assert first[name]["scores"] == second[name]["scores"]
+
+    dest = tmp_path / "context"
+    context = [*options, "--replay_dir", str(joint), "--context_bank", str(training), "--outdir", str(dest)]
+    with pytest.raises(ValueError, match="lead_fd"):
+        compare_models.main(context)
+    np.savez(training, event_ids=train_ids, strain_fd=spectra, lead_fd=np.zeros((len(train_ids), 226), np.complex64))
+    np.savez(signals, event_ids=ids, strain_fd=np.ones((len(ids), 513), np.complex64),
+             lead_fd=np.ones((len(ids), 226), np.complex64))
+    compare_models.main(context)
+    replayed = json.loads((dest / "waveforms.json").read_text())
+    np.testing.assert_array_equal(replayed["context_gain"], 0)
+    assert replayed["models"] == second
 
 
 def test_phase_grid_uses_shared_optimizer_and_distinct_models(tmp_path, monkeypatch, raw_catalogue):
