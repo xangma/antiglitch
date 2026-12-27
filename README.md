@@ -1,2 +1,115 @@
 # antiglitch
-Remove glitches using Bayesian inference of a quasi-physical model
+
+Estimate and subtract a short detector glitch from a whitened strain window. The
+parameter model fits amplitude, phase, central frequency, lognormal width and arrival time.
+The catalogue fits are noisy reference estimates. A good parameter score alone
+does not establish safe subtraction.
+
+## Setup
+
+From the repository root, create a CPU environment with Python 3.12 and uv.
+
+```sh
+uv venv --python 3.12
+uv pip install --torch-backend cpu -e '.[cvnn,test]'
+source .venv/bin/activate
+python -m pytest -q tests/es/test_compare_models.py
+```
+
+The tests above use generated fixtures. For detector experiments, provide the four-second strain and PSD snippets in `data/`, named like
+`H1-blip-0001.npz`, alongside `all_PE_v3.json` and the Gravity Spy mapping
+`key2gspy.pkl`. Use trusted local catalogue files. Without GPS metadata the
+loader warns and can only identify duplicate strain by content.
+Run `python scripts/audit_catalogue.py --tiny` before training on a new catalogue.
+
+The loader deduplicates strain and keeps shared source IDs and overlapping
+four-second GPS windows together across detectors. A deterministic group order
+gives approximately 70/10/10/10 percent for training, validation, uncertainty
+calibration and final testing. Optimizer seeds leave the partitions fixed.
+Changing the catalogue can move groups and invalidates old checkpoints.
+
+## Phase comparison
+
+The research default for `train_cvnn.py` is `phase_equivariant`. A common phase
+rotation should rotate the reconstructed glitch by the same angle and leave
+its amplitude, central frequency, width and arrival time unchanged. This
+symmetry applies to the interior Fourier bins. An arrival-time shift introduces
+a frequency-dependent phase ramp, which the model still needs to learn.
+
+| Primary comparison | What the model does |
+| --- | --- |
+| `phase_equivariant` | Learns phase with complex convolutions, magnitude gates and a rotating phase head |
+| `phase_hybrid` | Learns frequency, width and time, then fits complex amplitude by least squares using the measured inverse ASD |
+| `phase_real` | Learns from real and imaginary channels with unconstrained real convolutions |
+
+```sh
+python scripts/train_cvnn.py --outdir reports/equivariant
+python scripts/eval_static.py --ckpt reports/equivariant/checkpoint/sgd_best.pt --output reports/equivariant/validation.json
+python scripts/compare_models.py --phase_comparison primary --seed 123 --outdir reports/primary123
+```
+
+Use `--model_name phase_hybrid` or `--model_name phase_real` to train a comparator
+on its own. The comparison runner trains each model from scratch. The original
+`--phase_comparison` flag, also written `--phase_comparison all`, adds four controls.
+
+| Additional control | Input and constraint |
+| --- | --- |
+| `phase_magnitude` | Magnitude only, discarding common phase |
+| `phase_time` | Real inverse FFT of the scaled spectrum |
+| `phase_complex` | Complex convolutions with separate real and imaginary activations |
+| `param_transformer` | Larger real attention reference with Fourier quadratures |
+
+The six CNNs have similar real parameter counts. The comparison with
+`phase_real` tests whether the imposed symmetry helps beyond providing both
+quadratures. The hybrid tests the combined model and analytic fit.
+
+Use separate output directories for different seeds. The primary comparison
+selects checkpoints by validation parameter loss. Evaluate subtraction separately
+against unchanged strain and the analytic fit. The reported delta is the median
+paired energy ratio difference from `phase_real`. Negative favors the candidate.
+The 95% bootstrap interval
+resamples whole overlap groups within a seed and excludes optimizer variability.
+For multiple seeds, average the paired differences per event before taking the
+median. Resample both seeds and groups, keeping the same draws for each model.
+Reserve `--split test` for a frozen choice. The legacy ES report key `test_eval`
+denotes validation during fitting. Check its split and manifest before comparing
+historical runs.
+
+## Waveform recovery
+
+```sh
+python scripts/compare_models.py --waveform_seeds 123 124 125 126 127 --sgd_epochs 24 --train_batch_size 128 --device cuda --outdir runs/waveforms
+```
+
+The four CNNs predict the interior Fourier bins directly or correct the same
+analytic fit. Each source contributes four off-centre background windows.
+Train on single and double synthetic pulses in these measured backgrounds.
+All networks see the same inputs, rotations and batch order within a seed.
+Use the final epoch. In `waveforms.json`, single, double and curved report
+squared waveform error divided by target energy. Curved adds a quadratic phase
+absent from training. Background measures the energy removed by the estimator
+relative to input energy. Real measures remaining energy on the original trigger.
+Pass `--injections` as below for signal preservation on those triggers.
+
+## Subtraction and signal preservation
+
+The native spectrum has 513 bins at 8 Hz spacing. A shared training RMS per bin
+preserves the angle of both quadratures. The phase label stays in radians. Undo
+the RMS scale and apply each event's inverse ASD once to the analytic template.
+Score the interior bins. DC and Nyquist have no continuous phase.
+
+`scripts/eval_static.py` works without a checkpoint and compares unchanged strain
+with a grid search over shape and delay. Both the grid search and the hybrid
+project the whitened data onto a unit-amplitude template. An energy ratio of 1
+means unchanged energy. A smaller ratio can also mean lost astrophysical signal.
+
+To check preservation, pass `--injections signals.npz` containing `event_ids` in
+the selected split's order and complex `strain_fd` of shape `(N, 513)`. Supply
+unwhitened signal templates in the same units and centred orthonormal FFT
+convention as `antiglitch.utils.to_fd`. The evaluator subtracts with and without
+the injection. Ideal paired signal gain is 1 and fractional distortion is 0.
+Use realistic injections and independent clean windows before deployment.
+
+For uncertainty-enabled transformer checkpoints, `scripts/calibrate_uncertainty.py`
+fits scales on calibration and reports coverage on test. It accesses the final
+split.

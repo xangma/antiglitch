@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antiglitch"
-version = "0.0.1"
+version = "0.1.0"
 authors = [
   { name="Andrew Lundgren", email="andrew.lundgren@port.ac.uk" },
 ]
-description = "Remove glitches using Bayesian inference of a quasi-physical model"
+description = "Model detector glitches with analytic fits and real or complex neural networks"
 readme = "README.md"
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -16,8 +16,14 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "numpy", "scipy", "jax", "numpyro"
+    "numpy", "scipy", "jax", "numpyro>=0.23"
 ]
 
-[tool.setuptools]
-packages = ["antiglitch"]
+[project.optional-dependencies]
+cvnn = ["torch>=2.10", "complextorch>=1.2,<2", "tqdm", "matplotlib", "tensorboard"]
+test = ["pytest", "ruff"]
+catalogue = ["gwpy", "arviz", "pycbc"]
+
+[tool.setuptools.packages.find]
+include = ["antiglitch", "antiglitch.*"]
+namespaces = false

@@ -1,0 +1,523 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+
+import numpy as np
+import subprocess
+import sys
+from dataclasses import dataclass
+from itertools import product
+from pathlib import Path
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from antiglitch.cvnn.es.config import DEFAULT_PHASE_MODEL, PHASE_MODELS
+
+PRIMARY_MODELS = {
+    DEFAULT_PHASE_MODEL: "primary",
+    "phase_hybrid": "physics_comparator",
+    "phase_real": "real_baseline",
+}
+
+
+def _run(cmd: list[str]) -> None:
+    print("[run]", " ".join(cmd))
+    subprocess.run(cmd, check=True)
+
+
+def _parse_csv_bool(text: str) -> list[bool]:
+    out: list[bool] = []
+    for tok in str(text).split(","):
+        t = tok.strip().lower()
+        if not t:
+            continue
+        if t in {"1", "true", "t", "yes", "y"}:
+            out.append(True)
+        elif t in {"0", "false", "f", "no", "n"}:
+            out.append(False)
+        else:
+            raise ValueError(f"Invalid bool token '{tok}' in '{text}'")
+    return out
+
+
+def _parse_csv_float(text: str) -> list[float]:
+    out: list[float] = []
+    for tok in str(text).split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        out.append(float(t))
+    return out
+
+
+def _choices(text: str, *allowed: str) -> list[str]:
+    values = [value.strip().lower() for value in text.split(",") if value.strip()]
+    for value in values:
+        if value not in allowed:
+            raise ValueError(f"Unsupported option {value!r}, expected one of {allowed}")
+    return values
+
+
+@dataclass(frozen=True)
+class AblationCfg:
+    complex_aware_attention: bool
+    rel_pos_bias: bool
+    input_mode: str
+    overlap_weight: float
+    use_freq_features: bool
+    detector_fusion: str
+    rel_pos_scheme: str
+    align_mode: str
+    phase_align_mode: str
+    model_name: str = "param_transformer"
+
+    def label(self) -> str:
+        if self.model_name != "param_transformer":
+            return self.model_name
+        return (
+            f"ca{int(self.complex_aware_attention)}_"
+            f"rp{int(self.rel_pos_bias)}_"
+            f"rs{self.rel_pos_scheme}_"
+            f"im{self.input_mode}_"
+            f"ov{self.overlap_weight:g}_"
+            f"uf{int(self.use_freq_features)}_"
+            f"df{self.detector_fusion}_"
+            f"a{self.align_mode}_"
+            f"p{self.phase_align_mode}"
+        )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description=(
+            "Compare phase models or run transformer ablations with AdamW."
+        )
+    )
+    ap.add_argument("--outdir", type=str, required=True)
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--waveform_seeds", type=int, nargs="+", help="Compare waveform estimators at these seeds")
+    ap.add_argument("--datadir", default="data", help="Snippet folder for waveform comparison")
+    ap.add_argument("--injections", help="Optional paired validation signals for waveform comparison")
+    modes.add_argument(
+        "--phase_comparison", nargs="?", const="all", choices=("primary", "all"),
+        help="Run the equivariant, hybrid and real CNNs (primary) or all seven models (default).",
+    )
+    ap.add_argument("--baseline_dir", type=str, default="")
+    ap.add_argument("--device", type=str, default="cpu")
+    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--train_mode", choices=("sgd",), default="sgd")
+    ap.add_argument("--train_batch_size", type=int, default=16)
+    ap.add_argument("--num_workers", type=int, default=0)
+    ap.add_argument("--materialize_train", type=int, choices=[0, 1], default=0)
+    ap.add_argument("--materialize_test", type=int, choices=[0, 1], default=0)
+    ap.add_argument("--max_eval_batches", type=int, default=32)
+    ap.add_argument("--noise_scale", type=float, default=0.003)
+    ap.add_argument("--run_name_prefix", type=str, default="transformer_ablate")
+
+    # SGD knobs
+    ap.add_argument("--sgd_epochs", type=int, default=5)
+    ap.add_argument("--sgd_lr", type=float, default=1e-3)
+    ap.add_argument("--sgd_weight_decay", type=float, default=0.01)
+    ap.add_argument("--sgd_grad_clip", type=float, default=1.0)
+    ap.add_argument("--sgd_warmup_steps", type=int, default=100)
+    ap.add_argument("--sgd_max_train_batches", type=int, default=0)
+    ap.add_argument("--sgd_max_val_batches", type=int, default=0)
+
+    # ES knobs
+    ap.add_argument("--generations", type=int, default=5)
+    ap.add_argument("--population_size", type=int, default=16)
+    ap.add_argument("--eval_batches_per_member", type=int, default=2)
+
+    # Ablation grid
+    ap.add_argument("--complex_aware_attention", type=str, default="0,1")
+    ap.add_argument("--rel_pos_bias", type=str, default="0,1")
+    ap.add_argument("--input_mode", type=str, default="fd,tf")
+    ap.add_argument("--overlap_weight", type=str, default="0,0.05")
+    ap.add_argument("--use_freq_features", type=str, default="0,1")
+    ap.add_argument("--detector_fusion", type=str, default="none,concat")
+    ap.add_argument("--align_mode", type=str, default="none")
+    ap.add_argument("--align_ref_t0", type=float, default=0.0)
+    ap.add_argument("--align_warmup_steps", type=int, default=0)
+    ap.add_argument("--align_pred_every_n_steps", type=int, default=1)
+    ap.add_argument("--phase_align_mode", type=str, default="none")
+    ap.add_argument("--phase_align_ref_phi", type=float, default=0.0)
+    ap.add_argument("--phase_align_warmup_steps", type=int, default=0)
+    ap.add_argument("--phase_align_pred_every_n_steps", type=int, default=1)
+    ap.add_argument("--phase_align_band_fmin", type=float, default=None)
+    ap.add_argument("--phase_align_band_fmax", type=float, default=None)
+    ap.add_argument(
+        "--rel_pos_scheme",
+        type=str,
+        default="index",
+        help="CSV list for transformer_rel_pos_scheme: index,log_freq",
+    )
+    ap.add_argument("--transformer_log_freq_buckets", type=int, default=48)
+    ap.add_argument("--transformer_log_freq_max_ratio", type=float, default=8.0)
+    return ap
+
+
+def _build_grid(args: argparse.Namespace) -> list[AblationCfg]:
+    if args.phase_comparison:
+        names = PRIMARY_MODELS if args.phase_comparison == "primary" else (*PHASE_MODELS, "param_transformer")
+        return [
+            AblationCfg(False, name == "param_transformer", "fd", 0., False, "none",
+                        "index", "none", "none", name)
+            for name in names
+        ]
+    ca_vals = _parse_csv_bool(args.complex_aware_attention)
+    rp_vals = _parse_csv_bool(args.rel_pos_bias)
+    im_vals = _choices(args.input_mode, "fd", "tf")
+    ov_vals = _parse_csv_float(args.overlap_weight)
+    uf_vals = _parse_csv_bool(args.use_freq_features)
+    df_vals = _choices(args.detector_fusion, "none", "concat", "latent_xattn")
+    rs_vals = _choices(args.rel_pos_scheme, "index", "log_freq")
+    align_vals = _choices(args.align_mode, "none", "gt", "pred")
+    phase_align_vals = _choices(args.phase_align_mode, "none", "gt", "pred", "zero_mean")
+    grid: list[AblationCfg] = []
+    for ca, rp, rs, im, ov, uf, df in product(
+        ca_vals, rp_vals, rs_vals, im_vals, ov_vals, uf_vals, df_vals
+    ):
+        # Alignment is FD-only; avoid redundant TF runs when users provide alignment lists.
+        if str(im) == "fd":
+            a_vals = align_vals
+            p_vals = phase_align_vals
+        else:
+            a_vals = ["none"]
+            p_vals = ["none"]
+        for am, pm in product(a_vals, p_vals):
+            grid.append(
+                AblationCfg(
+                    complex_aware_attention=ca,
+                    rel_pos_bias=rp,
+                    input_mode=im,
+                    overlap_weight=float(ov),
+                    use_freq_features=uf,
+                    detector_fusion=df,
+                    rel_pos_scheme=rs,
+                    align_mode=str(am),
+                    phase_align_mode=str(pm),
+                )
+            )
+    if not grid:
+        raise ValueError("Ablation grid is empty; provide at least one value per dimension.")
+    return grid
+
+
+def _extract_metrics(metrics_payload: dict[str, Any]) -> dict[str, float | None]:
+    # SGD script format
+    if "best_val" in metrics_payload:
+        src = dict(metrics_payload.get("best_val", {}))
+        src["loss"] = metrics_payload.get("best_val_loss", src.get("loss"))
+    else:
+        src = dict(metrics_payload.get("test_eval", {}))
+    if src.get("loss") is None:
+        raise ValueError("Missing validation loss")
+    out: dict[str, float | None] = {}
+    for key in (
+        "loss",
+        "param_mae_log_amp",
+        "param_mse_log_amp",
+        "param_mae_log_f0",
+        "param_mse_log_f0",
+        "param_mae_log_gamma",
+        "param_mse_log_gamma",
+        "param_mae_t0",
+        "param_mse_t0",
+        "t0_abs_p90",
+        "phi_circ_mae_rad",
+        "phi_circ_rmse_rad",
+        "overlap",
+    ):
+        val = src.get(key)
+        if val is not None and not np.isfinite(float(val)):
+            raise ValueError(f"Non-finite validation metric: {key}")
+        out[key] = None if val is None else float(val)
+    return out
+
+
+def _run_one(args: argparse.Namespace, cfg: AblationCfg, run_dir: Path) -> dict[str, float | None]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    attn_mode = "complex" if cfg.complex_aware_attention else "standard"
+    tf_mode = int(cfg.input_mode == "tf")
+    rel_pos = int(cfg.rel_pos_bias)
+    rel_pos_scheme = str(cfg.rel_pos_scheme) if rel_pos == 1 else "index"
+    align_mode = str(cfg.align_mode) if tf_mode == 0 else "none"
+    phase_align_mode = str(cfg.phase_align_mode) if tf_mode == 0 else "none"
+    overlap_w = float(cfg.overlap_weight)
+    use_freq_features = int(cfg.use_freq_features)
+    detector_fusion = str(cfg.detector_fusion)
+    phase_band_tag = ""
+    if (
+        phase_align_mode == "zero_mean"
+        and args.phase_align_band_fmin is not None
+        and args.phase_align_band_fmax is not None
+    ):
+        phase_band_tag = (
+            f"_pb{float(args.phase_align_band_fmin):g}-{float(args.phase_align_band_fmax):g}"
+        )
+    run_name = f"{args.run_name_prefix}_{cfg.label()}{phase_band_tag}_s{int(args.seed)}"
+
+    shared = (
+        "device", "seed", "train_batch_size", "num_workers", "materialize_train",
+        "materialize_test", "noise_scale", "sgd_epochs", "sgd_lr", "sgd_weight_decay",
+        "sgd_grad_clip", "sgd_warmup_steps", "sgd_max_train_batches", "sgd_max_val_batches",
+        "align_ref_t0", "align_warmup_steps", "align_pred_every_n_steps", "phase_align_ref_phi",
+        "phase_align_warmup_steps", "phase_align_pred_every_n_steps",
+    )
+    options = {name: getattr(args, name) for name in shared}
+    options.update(
+        outdir=run_dir, preset="transformer_param_pe_sgd", train_mode="sgd",
+        model_name=cfg.model_name, run_name=run_name, transformer_attn_score_mode=attn_mode,
+        transformer_use_rel_pos_bias=rel_pos, transformer_rel_pos_scheme=rel_pos_scheme,
+        transformer_use_tf_mode=tf_mode, lambda_overlap=overlap_w, use_freq_features=use_freq_features,
+        detector_fusion=detector_fusion, align_mode=align_mode, phase_align_mode=phase_align_mode,
+    )
+    if rel_pos_scheme == "log_freq":
+        options.update(transformer_log_freq_buckets=args.transformer_log_freq_buckets,
+                       transformer_log_freq_max_ratio=args.transformer_log_freq_max_ratio)
+    if phase_align_mode == "zero_mean":
+        options.update(phase_align_band_fmin=args.phase_align_band_fmin,
+                       phase_align_band_fmax=args.phase_align_band_fmax)
+    cmd = [sys.executable, "scripts/train_transformer_sgd.py"]
+    for key, value in options.items():
+        if value is not None:
+            cmd.extend([f"--{key}", str(value)])
+    if args.phase_comparison:
+        cmd.extend(["--predict_uncertainty", "0", "--phi_head", "sincos", "--log_backend", "none"])
+    _run(cmd)
+    metrics_path = run_dir / "metrics.json"
+    if not metrics_path.exists():
+        raise RuntimeError(f"Missing metrics file: {metrics_path}")
+    payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+    metrics = _extract_metrics(payload)
+    if args.phase_comparison:
+        report = run_dir / "subtraction.json"
+        _run([sys.executable, "scripts/eval_static.py", "--ckpt",
+              str(run_dir / "checkpoint" / "sgd_best.pt"), "--device", args.device,
+              "--split", "validation", "--output", str(report)])
+        scores = json.loads(report.read_text(encoding="utf-8"))["medians"]
+        metrics.update(energy_ratio=scores[cfg.model_name]["all"]["energy_ratio"],
+                       worse_fraction=scores[cfg.model_name]["all"]["worse_fraction"],
+                       analytic_ratio=scores["analytic"]["all"]["energy_ratio"])
+    return metrics
+
+
+def _paired_differences(rows):
+    """Bootstrap matched event differences by independent GPS group for a single seed."""
+    scores = {}
+    reference_ids = None
+    for row in rows:
+        payload = json.loads((Path(row["run_dir"]) / "subtraction.json").read_text())
+        name = row["model_name"]
+        events = [e for e in payload["events"] if e["method"] == name]
+        ids = (payload["manifest_hash"], [(e["group"], e["event"]) for e in events])
+        if reference_ids is not None and ids != reference_ids:
+            raise ValueError("Phase comparison requires identical evaluation events")
+        reference_ids = ids
+        scores[name] = np.array([e["energy_ratio"] for e in events])
+    groups = np.array([group for group, _ in reference_ids[1]])
+    indices = [np.flatnonzero(groups == group) for group in np.unique(groups)]
+    rng = np.random.default_rng(0)
+    draws = [np.concatenate([indices[i] for i in draw])
+             for draw in rng.integers(len(indices), size=(2000, len(indices)))]
+    for row in rows:
+        delta = scores[row["model_name"]] - scores["phase_real"]
+        lo, hi = np.percentile([np.median(delta[draw]) for draw in draws], [2.5, 97.5])
+        row.update(phase_role=PRIMARY_MODELS.get(row["model_name"], "additional_control"),
+                   median_delta_vs_real=float(np.median(delta)),
+                   delta_ci_low=float(lo), delta_ci_high=float(hi))
+
+
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    cols = list(rows[0].keys())
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for row in rows:
+            w.writerow(row)
+
+
+def _row_from_cfg(
+    args: argparse.Namespace, cfg: AblationCfg, run_dir: Path, metrics: dict[str, float | None]
+) -> dict[str, Any]:
+    tf_mode = int(str(cfg.input_mode) == "tf")
+    rel_pos_eff = int(cfg.rel_pos_bias)
+    rel_scheme_eff = str(cfg.rel_pos_scheme) if rel_pos_eff == 1 else "index"
+    align_eff = str(cfg.align_mode) if tf_mode == 0 else "none"
+    phase_eff = str(cfg.phase_align_mode) if tf_mode == 0 else "none"
+    return {
+        "idx": -1,
+        "model_name": cfg.model_name,
+        "seed": args.seed,
+        "train_mode": str(args.train_mode),
+        "run_dir": str(run_dir),
+        "complex_aware_attention": int(cfg.complex_aware_attention),
+        "rel_pos_bias": rel_pos_eff,
+        "rel_pos_scheme": rel_scheme_eff,
+        "log_freq_num_buckets": int(args.transformer_log_freq_buckets),
+        "log_freq_max_ratio": float(args.transformer_log_freq_max_ratio),
+        "input_mode": str(cfg.input_mode),
+        "overlap_weight": float(cfg.overlap_weight),
+        "use_freq_features": int(cfg.use_freq_features),
+        "detector_fusion": str(cfg.detector_fusion),
+        "align_mode": align_eff,
+        "align_ref_t0": float(args.align_ref_t0),
+        "align_warmup_steps": int(args.align_warmup_steps),
+        "align_pred_every_n_steps": int(args.align_pred_every_n_steps),
+        "phase_align_mode": phase_eff,
+        "phase_align_ref_phi": float(args.phase_align_ref_phi),
+        "phase_align_warmup_steps": int(args.phase_align_warmup_steps),
+        "phase_align_pred_every_n_steps": int(args.phase_align_pred_every_n_steps),
+        "phase_align_band_fmin": (
+            float(args.phase_align_band_fmin) if args.phase_align_band_fmin is not None else None
+        ),
+        "phase_align_band_fmax": (
+            float(args.phase_align_band_fmax) if args.phase_align_band_fmax is not None else None
+        ),
+        **metrics,
+    }
+
+
+def _train_waveform(args, seed, model, x, fit, target):
+    import torch
+    from antiglitch.cvnn.es.sgd_trainer import _warmup_cosine_lr_lambda
+
+    rng = torch.Generator(device=x.device).manual_seed(seed)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.sgd_lr, weight_decay=args.sgd_weight_decay)
+    steps = args.sgd_epochs * ((len(x) - 1) // args.train_batch_size + 1)
+    schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: _warmup_cosine_lr_lambda(
+        step, total_steps=steps, warmup_steps=args.sgd_warmup_steps))
+    history = []
+    for _ in range(args.sgd_epochs):
+        errors = []
+        order = torch.randperm(len(x), device=x.device, generator=rng)
+        for ix in order.split(args.train_batch_size):
+            rot = torch.exp(2j * torch.pi * torch.rand(len(ix), 1, device=x.device, generator=rng))
+            optimizer.zero_grad(set_to_none=True)
+            pred = model(x[ix] * rot, fit[ix] * rot)
+            loss = (pred - target[ix] * rot).abs().square().sum(1) / target[ix].abs().square().sum(1)
+            loss.mean().backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.sgd_grad_clip, error_if_nonfinite=True)
+            optimizer.step()
+            schedule.step()
+            errors.append(loss.detach())
+        history.append(float(torch.cat(errors).mean()))
+    return history
+
+
+def _compare_waveforms(args, outdir):
+    """Train for a fixed budget. Only evaluate the final weights on validation."""
+    import torch
+    from scripts.eval_static import bank_estimate, load_injections, signal_response, waveform_examples
+    from antiglitch.cvnn.es.loaders import make_dataloaders
+    from antiglitch.cvnn.es_cvnn_models import WaveformCNN
+
+    if min(args.sgd_epochs, args.train_batch_size, args.sgd_grad_clip) <= 0:
+        raise ValueError("Waveform comparison requires positive epochs, batch size and gradient clip")
+    if len(set(args.waveform_seeds)) != len(args.waveform_seeds):
+        raise ValueError("Use distinct waveform seeds")
+    device = torch.device(args.device)
+    train, val = make_dataloaders(device, args.train_batch_size, 0, seed=123,
+                                  target_kind="param5", datadir=args.datadir)
+    ds = val.dataset
+    if set(train.dataset.group_ids) & set(ds.group_ids):
+        raise ValueError("Training and validation groups overlap")
+    noise, target, freqs, weight = waveform_examples(train.dataset, device)
+    x = noise + target
+    fit = bank_estimate(x, freqs, weight)
+    background, truth, _, inv = waveform_examples(ds, device)
+    n = len(ds)
+    real = torch.as_tensor(ds.X_raw, device=device).clone()
+    real[:, [0, -1]] = 0
+    # Hold out a nonlinear phase law to probe transfer beyond the training family.
+    curved = truth[:2*n] * torch.exp(3j * (freqs / 300).square())
+    data = [background + truth, background[:2*n] + curved, background[:n], real]
+    if args.injections:
+        signal = load_injections(args.injections, ds.event_ids).to(device) * inv[:n]
+        signal[:, [0, -1]] = 0
+        data.append(real + signal)
+    observed = torch.cat(data)
+    weights = inv[:n].repeat(len(observed)//n, 1)
+    base = bank_estimate(observed, freqs, weights)
+    report = dict(n_train=len(x), manifest_hash=ds.manifest_hash, split=ds.split, events=ds.event_ids.tolist(),
+                  groups=ds.group_ids.tolist(), options=vars(args), models={})
+
+    def score(name, pred, **info):
+        def energy(y):
+            return y.abs().square().sum(1)
+
+        labels = torch.cat([truth, curved])
+        estimates, removed, centre, *injected = pred.split([len(labels), n, n] + ([n] if args.injections else []))
+        error = energy(estimates - labels) / energy(labels)
+        single, double, extrapolated = error.view(3, 2, n).mean(1)
+        clean = real - centre
+        metrics = dict(single=single, double=double, curved=extrapolated,
+                       background=energy(removed) / energy(background[:n]),
+                       real=energy(clean) / energy(real))
+        if args.injections:
+            metrics["gain"], metrics["distortion"] = signal_response(clean, real + signal - injected[0], signal)
+        report["models"][name] = dict(**info, scores={k: v.tolist() for k, v in metrics.items()})
+        print(name, {k: round(float(v.median()), 5) for k, v in metrics.items()}, flush=True)
+
+    score("unchanged", torch.zeros_like(base))
+    score("analytic", base)
+    score("analytic_twice", base + bank_estimate(observed - base, freqs, weights))
+    for seed in args.waveform_seeds:
+        for correction, complex_conv in product((False, True), repeat=2):
+            name = ("complex" if complex_conv else "real") + ("_correction" if correction else "_direct")
+            torch.manual_seed(seed)
+            model = WaveformCNN(complex_conv=complex_conv, correction=correction).to(device)
+            history = _train_waveform(args, seed, model, x, fit, target)
+            key = f"{name}_{seed}"
+            torch.save(dict(model_state=model.state_dict(), correction=correction, complex_conv=complex_conv,
+                            manifest_hash=ds.manifest_hash, seed=seed), outdir / f"{key}.pt")
+            model.eval()
+            with torch.no_grad():
+                pred = torch.cat([model(a, b) for a, b in zip(observed.split(64), base.split(64), strict=True)])
+            count = sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters())
+            score(key, pred, loss=history, parameters=count)
+    (outdir / "waveforms.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+    outdir = Path(args.outdir).resolve()
+    outdir.mkdir(parents=True, exist_ok=True)
+    if args.waveform_seeds:
+        return _compare_waveforms(args, outdir)
+    if args.injections or args.datadir != "data":
+        raise ValueError("Use --waveform_seeds for custom data and injections")
+    grid = _build_grid(args)
+    rows: list[dict[str, Any]] = []
+    print(f"[ablation] runs={len(grid)} train_mode={args.train_mode}")
+    for idx, cfg in enumerate(grid):
+        run_dir = outdir / "runs" / f"{idx:02d}_{cfg.label()}"
+        metrics = _run_one(args, cfg, run_dir)
+        row = _row_from_cfg(args, cfg, run_dir, metrics)
+        row["idx"] = int(idx)
+        rows.append(row)
+        print(f"[{idx+1}/{len(grid)}] {cfg.label()} validation loss {metrics['loss']:.5g}")
+
+    if args.phase_comparison:
+        _paired_differences(rows)
+    _write_csv(outdir / "ablation_results.csv", rows)
+    (outdir / "ablation_results.json").write_text(
+        json.dumps({"rows": rows}, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8"
+    )
+
+    if str(args.baseline_dir).strip():
+        print(
+            "[ablation] baseline_dir provided but direct compare is skipped for SGD ablation outputs."
+        )
+
+    print(f"[ablation] wrote {outdir / 'ablation_results.csv'}")
+
+
+if __name__ == "__main__":
+    main()

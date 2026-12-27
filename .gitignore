@@ -127,3 +127,24 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Local detector inputs, model state and experiment products
+/data/
+runs/
+reports/
+plots/
+checkpoints/
+wandb/
+/kernel_cache/
+*.npz
+*.npy
+*.pt
+*.pth
+*.pkl
+*.h5
+*.hdf5
+*.gwf
+*.ckpt
+*.safetensors
+events.out.tfevents*
+.ruff_cache/
