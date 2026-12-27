@@ -129,6 +129,16 @@ two noise windows are exchangeable given the glitch, their difference has
 zero conditional mean given the sum. Trigger selection and changing detector
 noise can bias this [noisy target](https://proceedings.mlr.press/v80/lehtinen18a.html).
 
+### Single-detector phase evolution
+
+Train and replay the joint models with `--phase_evolution curvature` and
+`--phase_evolution magnitude` in separate directories. Each adds two channels
+to the original strain. For neighbours one or three bins away, multiply
+their values after scaling each z by 1/√(1+|z|²). Multiply that product by
+the conjugated central bin. The added phase relative to the centre is the
+second difference, unchanged by a common rotation or arrival delay. The
+magnitude control uses the same amplitudes and retains the central phase.
+
 ### Predicting the merger from earlier strain
 
 Regenerate both injection archives above. Add `--broad` to the training

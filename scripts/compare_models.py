@@ -106,6 +106,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
     ap.add_argument("--joint_weight", type=float, help="Joint glitch and merger heads with this paired distortion penalty")
     ap.add_argument("--noise_pair", action="store_true", help="Train the joint glitch head with off-centre noise pairs")
+    ap.add_argument("--phase_evolution", choices=("curvature", "magnitude"), help="Joint spectral phase features or control")
     ap.add_argument("--context_bank", help="Predict real-trigger mergers from earlier strain using training templates")
     ap.add_argument("--shuffle_context", action="store_true", help="Rotate merger predictions between validation events")
     ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
@@ -649,17 +650,18 @@ def _compare_waveforms(args, outdir):
             complex_conv = variant == "complex"
             torch.manual_seed(seed)
             model = WaveformCNN(complex_conv=complex_conv, correction=correction,
-                                radial=variant == "radial", joint=joint).to(device)
+                                radial=variant == "radial", joint=joint, evolution=args.phase_evolution).to(device)
             key = f"{name}_{seed}"
             metadata = dict(correction=correction, complex_conv=complex_conv, manifest_hash=ds.manifest_hash, seed=seed)
             if model.radial:
                 metadata["radial"] = True
             if joint:
-                metadata.update(joint_weight=args.joint_weight, noise_pair=args.noise_pair)
+                metadata.update(joint_weight=args.joint_weight, noise_pair=args.noise_pair, evolution=args.phase_evolution)
             path = Path(args.replay_dir or outdir) / f"{key}.pt"
             if args.replay_dir:
                 ckpt = torch.load(path, map_location=device, weights_only=True)
                 ckpt.setdefault("noise_pair", False)
+                ckpt.setdefault("evolution", None)
                 if any(ckpt[k] != v for k, v in metadata.items()):
                     raise ValueError(f"Checkpoint metadata mismatch for {key}")
                 model.load_state_dict(ckpt["model_state"])
@@ -684,8 +686,8 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("Shuffling requires a context bank")
     if args.context_bank and not (args.replay_dir and args.injections and args.joint_weight is not None):
         raise ValueError("Inspiral context requires joint replay with validation injections")
-    if args.noise_pair and args.joint_weight is None:
-        raise ValueError("--noise_pair requires --joint_weight")
+    if (args.noise_pair or args.phase_evolution) and args.joint_weight is None:
+        raise ValueError("--noise_pair or --phase_evolution requires --joint_weight")
     if args.real_benchmark and not args.replay_dir:
         raise ValueError("Use --real_benchmark with frozen weights via --replay_dir")
     outdir = Path(args.outdir).resolve()

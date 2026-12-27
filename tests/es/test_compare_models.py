@@ -294,14 +294,23 @@ def test_waveform_reconstruction(correction):
         assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
-def test_joint_estimator_and_paired_loss():
+@pytest.mark.parametrize("evolution", [None, "curvature", "magnitude"])
+def test_joint_estimator_and_paired_loss(evolution):
     import torch
     from antiglitch.cvnn.es_cvnn_models import WaveformCNN
     from scripts.eval_static import signal_response
 
-    model = WaveformCNN(complex_conv=True, correction=False, joint=True)
+    model = WaveformCNN(complex_conv=True, correction=False, joint=True, evolution=evolution)
     x, signal, glitch = torch.randn(3, 4, 513, dtype=torch.complex64)
     rotation = torch.exp(torch.tensor(1.4j))
+    if evolution:
+        tone = torch.exp(.3j * torch.arange(12))[None, None]
+        y = model._phase_channels(tone)
+        torch.testing.assert_close(y[:, 1:, 3:-3], tone[:, :, 3:-3].expand(-1, 2, -1) / 2)
+        chirp = torch.exp(.1j * torch.arange(12).square())[None, None]
+        offset = .2j if evolution == "curvature" else 0j
+        torch.testing.assert_close(model._phase_channels(chirp)[0, 1, 5], chirp[0, 0, 5]*torch.exp(torch.tensor(offset))/2)
+        assert not model(torch.zeros_like(x)).any()
     g, h = model(x, components=True)
     torch.testing.assert_close(g, model(x))
     for y, rotated in zip((g, h), model(x * rotation, components=True), strict=True):

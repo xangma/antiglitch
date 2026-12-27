@@ -1013,8 +1013,12 @@ class GlitchParamEncoder(nn.Module):
 class WaveformCNN(nn.Module):
     """Predict a glitch directly, as a correction, or jointly with a merger."""
 
-    def __init__(self, *, complex_conv: bool, correction: bool, radial: bool = False, joint: bool = False):
+    def __init__(self, *, complex_conv: bool, correction: bool, radial: bool = False, joint: bool = False,
+                 evolution: str | None = None):
         super().__init__()
+        if evolution is not None and (not joint or evolution not in ("curvature", "magnitude")):
+            raise ValueError("Phase features require a joint model and curvature or magnitude")
+        self.evolution = evolution
         if radial and complex_conv:
             raise ValueError("The radial control uses unconstrained real filters")
         if joint and correction:
@@ -1027,11 +1031,20 @@ class WaveformCNN(nn.Module):
         self.radial = radial
         self.complex_conv, self.correction = complex_conv, correction
         width, channels, dtype = (17, 1, torch.complex64) if complex_conv else (24, 2, torch.float32)
-        sizes = [channels * (1 + correction), *([width] * 6), channels * (1 + joint)]
+        sizes = [channels * (3 if evolution else 1 + correction), *([width] * 6), channels * (1 + joint)]
         self.layers = nn.ModuleList(
             nn.Conv1d(a, b, 5, padding=2*d, dilation=d, bias=not (complex_conv or radial), dtype=dtype)
             for a, b, d in zip(sizes[:-1], sizes[1:], (1, 2, 4, 8, 4, 2, 1), strict=True)
         )
+
+    def _phase_channels(self, z):
+        """Add the phase second difference to the central phase, cancelling linear delay."""
+        unit = z / (1 + z.abs().square()).sqrt()
+        channels = [z]
+        for d in (1, 3):
+            pair = F.pad(unit[..., :-2*d] * unit[..., 2*d:], (d, d))
+            channels.append(pair * z.conj() if self.evolution == "curvature" else pair.abs() * z)
+        return torch.cat(channels, 1)
 
     def forward(self, data, fit=None, *, components=False):
         if components and not self.joint:
@@ -1040,6 +1053,8 @@ class WaveformCNN(nn.Module):
             raise ValueError("A correction requires an analytic fit")
         z = torch.stack((data, fit), 1) if self.correction else data[:, None]
         z = z[..., 1:-1]
+        if self.evolution:
+            z = self._phase_channels(z)
         if not self.complex_conv:
             z = torch.cat((z.real, z.imag), 1)
         for layer in self.layers[:-1]:

@@ -77,5 +77,12 @@ training. Replayed frozen models in all three modes using the broad bank.
 Checked `tests/es/test_compare_models.py`, parity, Ruff E9/F, hashes and CPU
 replay. Repeat at norm 12 with seeds 20270101–20270108 alternating original
 and heavy masses. Average draws per trigger before paired resampling.
-Next, check projected amplitude with independent detector information.
-Keep calibration and test reserved.
+
+## Single-detector phase evolution
+
+Extend `WaveformCNN` in `antiglitch/cvnn/es_cvnn_models.py` to isolate phase
+curvature with a magnitude control. Keep `_joint_loss` in `scripts/compare_models.py`
+fixed. Reuse `fit_bank` in `scripts/eval_static.py` for a joint Bayesian baseline.
+Checked linear phase, chirps, silence and gradients with joint and reconstruction
+pytest cases in `tests/es/test_compare_models.py` and Ruff E9/F. Repeat the broad
+noise-pair training with both README controls. Reserve calibration and test.
