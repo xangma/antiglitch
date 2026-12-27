@@ -13,34 +13,104 @@ import torch
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from antiglitch.cvnn.catalogue import inverse_feature_scaling_tensor
+from antiglitch.cvnn.catalogue import inverse_feature_scaling_tensor, label_map
 from antiglitch.cvnn.es.config import ESConfig
 from antiglitch.cvnn.es.loaders import make_dataloaders
 from antiglitch.cvnn.es.inference import load_predict_trainer, predict_waveform
 from antiglitch.physics.antiglitch_fd import project_complex_amplitude, torch_fglitch_from_sample
 
 
-def fit_bank(data, freqs, inv):
-    """Search lognormal shapes and integer delays within the catalogue prior ±10 ms."""
-    f0, gamma = torch.cartesian_prod(
-        torch.logspace(1, np.log10(600), 16, device=data.device),
-        torch.logspace(np.log10(0.25), np.log10(8), 6, device=data.device),
-    ).T
-    zeros = torch.zeros_like(f0)
-    bank = torch_fglitch_from_sample(torch.ones_like(f0), zeros, f0, gamma, zeros, freqs)
+def central_power(spectrum):
+    """Antiglitch §V, mean square over the central 62.5 ms of whitened strain."""
+    return torch.fft.irfft(spectrum, norm="ortho").roll(512, -1)[..., 256:768].square().mean(-1)
+
+
+def archive_power(path, ids, data, freqs, inv, *, normalized):
+    """Replay archived parameter estimates. Reject ambiguous IDs and flag mismatched observations."""
+    table = json.loads(path.read_text())
+    index = {(table["ifo"][i], label_map[table["ml_label"][i]], n): i for i, n in table["num"].items()}
+    if len(index) != len(table["num"]) or not set(ids) <= index.keys():
+        raise ValueError(f"Missing or duplicate archive identifiers in {path.name}")
+
+    def column(key):
+        return torch.tensor([table[key][index[k]] for k in ids], device=data.device, dtype=torch.float64)
+
+    amp = torch.complex(column("amp_r"), column("amp_i"))
+    unit = torch_fglitch_from_sample(torch.ones_like(amp.real), torch.zeros_like(amp.real),
+                                    column("f0"), column("gbw"), column("time"), freqs, inv,
+                                    out_dtype=torch.complex128)
+    if normalized:
+        unit = unit / unit.norm(dim=1, keepdim=True)
+    residual = central_power(data - amp[:, None] * unit)
+    valid = (torch.isclose(central_power(data).double(), column("power"), rtol=1e-5)
+             & torch.isclose(residual, column("residual"), rtol=1e-5))
+    return [p if ok else None for p, ok in zip(residual.tolist(), valid.tolist(), strict=True)]
+
+
+def fit_bank(data, freqs, inv, method="analytic"):
+    """Fit a whitened lognormal or analytic sine-Gaussian within ±10 ms."""
+    if method in ("wavelet", "wavelet_bayes"):
+        centre, q = torch.cartesian_prod(torch.logspace(np.log10(40), 3, 16, device=data.device),
+                                        torch.linspace(3, 12, 6, device=data.device)).T
+        bank = torch.exp(-((freqs / centre[:, None] - 1) * q[:, None] / 2).square())
+    elif method in ("analytic", "refined"):
+        f0, gamma = torch.cartesian_prod(
+            torch.logspace(1, np.log10(600), 16, device=data.device),
+            torch.logspace(np.log10(0.25), np.log10(8), 6, device=data.device),
+        ).T
+        zeros = torch.zeros_like(f0)
+        bank = torch_fglitch_from_sample(torch.ones_like(f0), zeros, f0, gamma, zeros, freqs)
+    else:
+        raise ValueError(f"Unknown bank method {method}")
     unit = bank[None] * inv[:, None]
     unit[..., [0, -1]] = 0
     energy = unit.abs().square().sum(-1)
     # A one-sided complex correlation maximizes over phase for each time shift.
     corr = torch.fft.ifft(unit.conj() * data[:, None], n=1024, norm="forward")
     shifts = torch.arange(-81, 82, device=data.device)
+    if method == "wavelet_bayes":
+        # Equal prior odds of noise vs one uniformly chosen unit atom. Circular
+        # Gaussian coefficient variance 200 and unit whitened complex noise variance.
+        norm = energy.clamp_min(1e-12).sqrt()[..., None]
+        z = corr[..., shifts] / norm
+        variance = 200
+        shrink = variance / (1 + variance)
+        logits = shrink * z.abs().square().flatten(1) - np.log((1 + variance) * z[0].numel())
+        probs = torch.nn.functional.pad(logits, (0, 1)).softmax(1)[:, :-1].view_as(z)
+        coeff = torch.zeros_like(corr)
+        coeff[..., shifts] = shrink * probs * z / norm
+        return (unit * torch.fft.fft(coeff)[..., :len(freqs)]).sum(1)
     peak, idx = corr[..., shifts].abs().max(-1)
     score = peak.square() / energy.clamp_min(1e-12)
     best = score.argmax(-1)
     rows = torch.arange(len(data), device=data.device)
     delay = shifts[idx[rows, best]] / 8192
+    if method == "refined":
+        return _refine(data, freqs, inv, torch.stack((f0[best], gamma[best], delay), dim=1))
     template = unit[rows, best] * torch.exp(-2j * torch.pi * delay[:, None] * freqs)
     return template * project_complex_amplitude(data, template)[:, None]
+
+
+def _refine(data, freqs, inv, start):
+    """Continuous bounded least squares from each grid maximum, profiling out complex amplitude."""
+    from scipy.optimize import least_squares
+
+    grid = freqs.cpu().double()
+    estimates = []
+    for x, weight, initial in zip(data.cpu().cdouble(), inv.cpu().double(), start.cpu(), strict=True):
+        def residual(params):
+            f0, width, time = torch.from_numpy(params).view(3, 1)
+            unit = torch_fglitch_from_sample(torch.ones_like(f0), torch.zeros_like(f0), f0, width,
+                                            time, grid, weight, out_dtype=torch.complex128)[0]
+            unit[[0, -1]] = 0
+            return torch.view_as_real(x - unit * project_complex_amplitude(x, unit)).numpy().ravel()
+
+        bounds = ([10, .25, -.01], [600, 8, .01])
+        fit = least_squares(residual, np.clip(initial.numpy(), *bounds), bounds=bounds, x_scale="jac")
+        if not fit.success:
+            raise RuntimeError(fit.message)
+        estimates.append(x - torch.from_numpy(fit.fun.view(np.complex128)))
+    return torch.stack(estimates).to(data)
 
 
 def waveform_examples(ds, device):
@@ -87,9 +157,9 @@ def waveform_examples(ds, device):
     return noise, target, freqs, inv
 
 
-def bank_estimate(x, freqs, inv):
+def bank_estimate(x, freqs, inv, method="analytic"):
     """Limit FFT scratch space while processing a whole comparison set."""
-    return torch.cat([fit_bank(a, freqs, b) for a, b in zip(x.split(32), inv.split(32), strict=True)])
+    return torch.cat([fit_bank(a, freqs, b, method) for a, b in zip(x.split(32), inv.split(32), strict=True)])
 
 
 def signal_response(cleaned, cleaned_injected, signal):

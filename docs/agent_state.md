@@ -43,3 +43,13 @@ Used `--match_reference` for all nine cases and checked explicit subtraction on
 CPU for the first seed. Refit strengths within each paired bootstrap draw,
 excluding all copies of the held-out group. Next, evaluate preservation across
 signal strengths during training before considering a final model.
+
+## Real glitches
+
+Compare frozen models with archived and refitted estimators on validation.
+Reuse `fit_bank` and `torch_fglitch_from_sample` in `scripts/eval_static.py`
+and `_compare_waveforms` in `scripts/compare_models.py` for shared inputs
+and injection checks. Use the README real benchmark with a fresh output path.
+Checked waveform replay, off-grid fits, time centering and catalogue validation
+with pytest in `tests/es/test_compare_models.py` and Ruff E9/F. Resolve archive
+mismatches before expanding the paired sample. Keep the final split reserved.

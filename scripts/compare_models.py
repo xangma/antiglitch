@@ -105,6 +105,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--injections", help="Optional paired validation signals for waveform comparison")
     ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
     ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
+    ap.add_argument("--real_benchmark", action="store_true", help="Replay archived fits and refit conventional controls")
     ap.add_argument("--waveform_models", nargs="+", choices=("real", "complex", "radial"))
     ap.add_argument("--match_reference", help="Freeze subtraction strengths from a prior validation replay")
     modes.add_argument(
@@ -465,7 +466,9 @@ def _matched_scores(scores, groups, reference=None):
 def _compare_waveforms(args, outdir):
     """Train for a fixed budget. Only evaluate the final weights on validation."""
     import torch
-    from scripts.eval_static import bank_estimate, load_injections, signal_response, waveform_examples
+    from scripts.eval_static import (
+        archive_power, bank_estimate, central_power, load_injections, signal_response, waveform_examples,
+    )
     from antiglitch.cvnn.es.loaders import make_dataloaders
     from antiglitch.cvnn.es_cvnn_models import WaveformCNN
 
@@ -499,7 +502,8 @@ def _compare_waveforms(args, outdir):
         fit = torch.stack([bank_estimate(case, freqs, weight) for case in x])
     background, truth, freqs, inv = waveform_examples(ds, device)
     n = len(ds)
-    real = torch.as_tensor(ds.X_raw, device=device).clone()
+    raw = torch.as_tensor(ds.X_raw, device=device)
+    real = raw.clone()
     real[:, [0, -1]] = 0
     # Hold out a nonlinear phase law to probe transfer beyond the training family.
     curved = truth[:2*n] * torch.exp(3j * (freqs / 300).square())
@@ -513,6 +517,13 @@ def _compare_waveforms(args, outdir):
     base = bank_estimate(observed, freqs, weights)
     report = dict(manifest_hash=ds.manifest_hash, split=ds.split, events=ds.event_ids.tolist(),
                   groups=ds.group_ids.tolist(), options=vars(args), models={})
+    if args.real_benchmark:
+        sources = ds.test_ids.tolist()
+        report.update(sources=sources, archive={})
+        for name in ("mle", "v3"):
+            path = Path(args.datadir) / f"all_PE_{name}.json"
+            powers = archive_power(path, sources, raw, freqs, inv[:n], normalized=name == "mle")
+            report["archive"][name] = dict(sha256=sha256(path.read_bytes()).hexdigest(), power512=powers)
     if not args.replay_dir:
         report.update(n_train=len(noise), training_cases=len(x))
     frozen = None
@@ -520,6 +531,8 @@ def _compare_waveforms(args, outdir):
         frozen = json.loads(Path(args.match_reference).read_text())
         if any(frozen[k] != report[k] for k in ("manifest_hash", "split", "events", "groups")):
             raise ValueError("Matching reference must use the same ordered validation groups")
+        if args.real_benchmark and "archive" not in frozen:
+            raise ValueError("Generate the matching reference with --real_benchmark too")
 
     def score(name, pred, **info):
         def energy(y):
@@ -533,6 +546,9 @@ def _compare_waveforms(args, outdir):
         metrics = dict(single=single, double=double, curved=extrapolated,
                        background=energy(removed) / energy(background[:n]),
                        real=energy(clean) / energy(real))
+        if args.real_benchmark:
+            # Preserve the measured DC and Nyquist bins in the time-domain residual.
+            metrics.update(power512=central_power(raw - centre), fit_power512=central_power(centre))
         if args.injections:
             metrics["gain"], metrics["distortion"] = signal_response(clean, real + signal - injected[0], signal)
             gain, distortion = signal_response(data[0] - estimates, data[-1] - injected[1], repeated)
@@ -550,6 +566,9 @@ def _compare_waveforms(args, outdir):
     score("unchanged", torch.zeros_like(base))
     score("analytic", base)
     score("analytic_twice", base + bank_estimate(observed - base, freqs, weights))
+    if args.real_benchmark:
+        for method in ("refined", "wavelet", "wavelet_bayes"):
+            score(method, bank_estimate(observed, freqs, weights, method))
     variants = args.waveform_models or ("real", "complex")
     for seed in args.waveform_seeds:
         for correction, variant in product((False, True), dict.fromkeys(variants)):
@@ -584,6 +603,8 @@ def _compare_waveforms(args, outdir):
 
 def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
+    if args.real_benchmark and not args.replay_dir:
+        raise ValueError("Use --real_benchmark with frozen weights via --replay_dir")
     outdir = Path(args.outdir).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
     if args.waveform_seeds:

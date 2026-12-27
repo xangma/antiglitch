@@ -130,6 +130,24 @@ Use `--waveform_models radial` to train or replay a real CNN with paired
 magnitude gates and bias-free real filters. It shares the complex model's
 activation while relaxing the constraints on real and imaginary mixing.
 
+### Real glitch benchmark
+
+Add `--real_benchmark` to the replay command above with both `all_PE_mle.json`
+and `all_PE_v3.json` in the snippet directory. In `waveforms.json`, `power512`
+measures [Antiglitch §V](https://arxiv.org/abs/2309.06594) residual power in
+the central 512 whitened samples. Compare the fraction above two by class,
+the distribution around one, background removal and paired merger distortion.
+Use `sources` for detector, class and number. Restrict archive comparisons to
+the same non-null rows. Null means input or replayed residual power disagreed
+with the catalogue. The MLE template is normalized. The v3 waveform uses
+posterior mean parameters. Neither archive can score a new injection.
+
+`refined` optimizes the lognormal fit continuously from the grid maximum.
+`wavelet` selects one sine-Gaussian. `wavelet_bayes` averages over the same grid
+with equal prior odds for noise alone and a single wavelet. Its complex
+coefficient prior gives RMS whitened time-domain norm 20. Full BayesWave
+allows a variable number of wavelets and requires a separate comparison.
+
 ## Subtraction and signal preservation
 
 The native spectrum has 513 bins at 8 Hz spacing. A shared training RMS per bin

@@ -330,6 +330,34 @@ def test_preservation_matching_holds_out_whole_groups():
     assert compare_models._matched_scores(shifted, groups)["gain90"]["strength"] == [1.]*4
 
 
+def test_real_benchmark(tmp_path):
+    import torch
+    from scripts.eval_static import archive_power, central_power, fit_bank, torch_fglitch_from_sample
+
+    f = torch.fft.rfftfreq(1024, 1/8192)
+    inv = torch.ones(1, 513)
+    inv[:, [0, -1]] = 0
+    row = dict(ifo="H1", ml_label="Blip", num=37, f0=143., gbw=2.3, time=.00133, amp_r=0., amp_i=20.)
+    args = [torch.tensor([v]) for v in (1., 0., row["f0"], row["gbw"], row["time"])]
+    unit = torch_fglitch_from_sample(*args, f, inv)
+    glitch = 20j * unit / unit.norm()
+    assert (fit_bank(glitch, f, inv, "refined") - glitch).norm() < 1e-4
+    wave = torch.exp(-((f / 1000 - 1) * 6).square() - 2j * torch.pi * f * 7/8192) * inv * 10j
+    for method in ("wavelet", "wavelet_bayes"):
+        assert (fit_bank(wave, f, inv, method) - wave).norm() < .01 * wave.norm()
+
+    noise = torch.zeros(1, 1024)
+    noise[0, [0, 511]] = torch.tensor([2., 100.])
+    x = glitch + torch.fft.rfft(noise, norm="ortho")
+    row.update(power=central_power(x).item(), residual=4/512)
+    path = tmp_path / "fits.json"
+    path.write_text(json.dumps({k: {"5": v} for k, v in row.items()}))
+    ids = [("H1", "blip", 37)]
+    assert archive_power(path, ids, x, f, inv, normalized=True) == pytest.approx([4/512], rel=1e-5)
+    assert archive_power(path, ids, x, f, inv, normalized=False) == [None]
+    assert archive_power(path, ids, x*2, f, inv, normalized=True) == [None]
+
+
 def test_waveform_comparison(tmp_path, raw_catalogue):
     import numpy as np
     import torch
