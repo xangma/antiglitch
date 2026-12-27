@@ -58,11 +58,11 @@ Resolve archive mismatches before expanding the sample. Reserve the final split.
 
 ## Joint estimation
 
-Preserve mergers on loud real triggers. Extended `WaveformCNN` in
-`antiglitch/cvnn/es_cvnn_models.py` and `_train_waveform` in
-`scripts/compare_models.py` with two heads for both complex and real controls.
-The paired loss needs no catalogue target on real data. Verified against
-`signal_response` with pytest in `tests/es/test_compare_models.py` and the
-parity suite, plus Ruff E9/F. Run the README joint comparison with seeds
-123–127, then replay on independent validation mergers. Report the full
-removal and matched distortion results by class before considering a test.
+Preserve mergers on loud triggers. Extended `WaveformCNN` and `_train_waveform`
+with two heads and a paired penalty checked against `signal_response`.
+Ran the README joint comparison on CUDA with seeds 123–127, replayed fresh
+validation mergers, checked the scores independently on CPU and kept test
+data reserved. Ran pytest on the comparison and parity suites and Ruff E9/F.
+Reuse `waveform_examples` in `_joint_loss` for noisy real targets. Repeat with
+`--noise_pair` and compare removal and distortion by class against the same
+models without it. Check the off-centre noise assumption on training sources.

@@ -314,7 +314,10 @@ def test_joint_estimator_and_paired_loss():
     torch.testing.assert_close(loss - control, distortion.square())
     other = compare_models._joint_loss(model, x, signal, glitch * 20, known, 1.)
     torch.testing.assert_close(loss[~known], other[~known])
-    loss.mean().backward()
+    paired = compare_models._joint_loss(model, x, signal, glitch, known, 1., background=-x)
+    # The sum vanishes, so the complex model predicts zero against a target of sqrt(2) x.
+    torch.testing.assert_close(paired - loss, 2 * x[:, 1:-1].abs().square().mean(1) * ~known)
+    paired.mean().backward()
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
@@ -444,11 +447,13 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
             assert row == models[key]
 
     joint = tmp_path / "joint"
-    options = [*args, "--joint_weight", "1", "--injections", str(signals)]
+    options = [*args, "--joint_weight", "1", "--noise_pair", "--injections", str(signals)]
     with pytest.raises(ValueError, match="training injections"):
         compare_models.main(options)
     compare_models.main([*options, "--train_injections", str(training), "--outdir", str(joint)])
     loaded = tmp_path / "loaded"
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        compare_models.main([*args, "--joint_weight", "1", "--replay_dir", str(joint), "--outdir", str(loaded)])
     compare_models.main([*options, "--replay_dir", str(joint), "--outdir", str(loaded)])
     first, second = [json.loads((p / "waveforms.json").read_text())["models"] for p in (joint, loaded)]
     for name in ("complex_joint_7", "radial_joint_7", "real_joint_7"):

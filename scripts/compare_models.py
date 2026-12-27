@@ -105,6 +105,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--injections", help="Optional paired validation signals for waveform comparison")
     ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
     ap.add_argument("--joint_weight", type=float, help="Joint glitch and merger heads with this paired distortion penalty")
+    ap.add_argument("--noise_pair", action="store_true", help="Train the joint glitch head with off-centre noise pairs")
     ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
     ap.add_argument("--real_benchmark", action="store_true", help="Replay archived fits and refit conventional controls")
     ap.add_argument("--waveform_models", nargs="+", choices=("real", "complex", "radial"))
@@ -409,7 +410,7 @@ def _training_cases(noise, glitch, signal=None):
     )
 
 
-def _joint_loss(model, base, signal, glitch, known, penalty):
+def _joint_loss(model, base, signal, glitch, known, penalty, background=None):
     """The injected difference is known even on real triggers where the glitch is unknown."""
     import torch
 
@@ -424,7 +425,15 @@ def _joint_loss(model, base, signal, glitch, known, penalty):
     scale = torch.where(eg > 0, eg / (eg / (40**2 / 2)).clamp_min(1).sqrt(), es)
     reconstruction = (energy(g0 - glitch) + energy(g1 - glitch)) / (2 * scale)
     merger = torch.where(known, (energy(h0) + energy(h1 - signal)) / 2, energy(h1 - h0 - signal))
-    return reconstruction * known + (0.2 * merger + penalty * energy(g1 - g0)) / es
+    loss = reconstruction * known + (0.2 * merger + penalty * energy(g1 - g0)) / es
+    if background is not None and (~known).any():
+        # Exchangeable noise cancels in the conditional mean of the difference given the sum.
+        x, b = base[~known] / np.sqrt(2), background[~known] / np.sqrt(2)
+        observed = x + b
+        error = (model(observed) - (x - b))[:, 1:-1]
+        rms = observed[:, 1:-1].abs().square().mean(1).clamp_min(1).sqrt()
+        loss[~known] += error.abs().square().mean(1) / rms
+    return loss
 
 
 def _train_waveform(args, seed, model, x, fit, target, reference, pairs=None):
@@ -457,7 +466,8 @@ def _train_waveform(args, seed, model, x, fit, target, reference, pairs=None):
                 g = target[0, ix] * torch.where(case[:, None] == 1, 2 * 6**loud, 1.)
                 g = g * (case[:, None] < 2)
                 base = torch.where(case[:, None] == 3, triggers[ix % sources], x[0, ix] + g)
-                loss = _joint_loss(model, base * rot, s, g * rot, case != 3, args.joint_weight)
+                background = x[0, ix] * rot if args.noise_pair else None
+                loss = _joint_loss(model, base * rot, s, g * rot, case != 3, args.joint_weight, background)
             else:
                 pred = model(x[case, ix] * rot, fit[case, ix] * rot)
                 loss = (pred - target[case, ix] * rot).abs().square().sum(1) / reference[case, ix]
@@ -522,8 +532,10 @@ def _compare_waveforms(args, outdir):
     if set(train.dataset.group_ids) & set(ds.group_ids):
         raise ValueError("Training and validation groups overlap")
 
-    def whitened(path, dataset, inv):
-        strain = load_injections(path, dataset.event_ids).to(device) * inv[:len(dataset)]
+    def injections(path, dataset, inv=None):
+        strain = load_injections(path, dataset.event_ids).to(device)
+        if inv is not None:
+            strain = strain * inv[:len(dataset)]
         strain[:, [0, -1]] = 0
         power = strain.abs().square().sum(1)
         if not (torch.isfinite(power) & (power > 0)).all():
@@ -534,15 +546,11 @@ def _compare_waveforms(args, outdir):
     if not args.replay_dir:
         noise, glitch, freqs, weight = waveform_examples(train.dataset, device)
         if joint:
-            bank = load_injections(args.train_injections, train.dataset.event_ids).to(device)
-            bank[:, [0, -1]] = 0
-            power = bank.abs().square().sum(1)
-            if not (torch.isfinite(power) & (power > 0)).all():
-                raise ValueError("Each training injection needs finite positive in-band energy")
+            bank = injections(args.train_injections, train.dataset)
             pairs = torch.as_tensor(train.dataset.X_raw, device=device), bank, weight
             x, target, fit, reference = noise[None], glitch[None], None, None
         else:
-            training = whitened(args.train_injections, train.dataset, weight) if args.train_injections else None
+            training = injections(args.train_injections, train.dataset, weight) if args.train_injections else None
             x, target, reference = _training_cases(noise, glitch, training)
             fit = torch.stack([bank_estimate(case, freqs, weight) for case in x])
     background, truth, freqs, inv = waveform_examples(ds, device)
@@ -554,7 +562,7 @@ def _compare_waveforms(args, outdir):
     curved = truth[:2*n] * torch.exp(3j * (freqs / 300).square())
     data = [background + truth, background[:2*n] + curved, background[:n], real]
     if args.injections:
-        signal = whitened(args.injections, ds, inv)
+        signal = injections(args.injections, ds, inv)
         repeated = signal.repeat(4, 1)
         data.extend((real + signal, data[0] + repeated))
     observed = torch.cat(data)
@@ -628,10 +636,11 @@ def _compare_waveforms(args, outdir):
             if model.radial:
                 metadata["radial"] = True
             if joint:
-                metadata["joint_weight"] = args.joint_weight
+                metadata.update(joint_weight=args.joint_weight, noise_pair=args.noise_pair)
             path = Path(args.replay_dir or outdir) / f"{key}.pt"
             if args.replay_dir:
                 ckpt = torch.load(path, map_location=device, weights_only=True)
+                ckpt.setdefault("noise_pair", False)
                 if any(ckpt[k] != v for k, v in metadata.items()):
                     raise ValueError(f"Checkpoint metadata mismatch for {key}")
                 model.load_state_dict(ckpt["model_state"])
@@ -652,6 +661,8 @@ def _compare_waveforms(args, outdir):
 
 def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
+    if args.noise_pair and args.joint_weight is None:
+        raise ValueError("--noise_pair requires --joint_weight")
     if args.real_benchmark and not args.replay_dir:
         raise ValueError("Use --real_benchmark with frozen weights via --replay_dir")
     outdir = Path(args.outdir).resolve()

@@ -109,24 +109,25 @@ on those mixtures separately from `gain` and `distortion` on real triggers.
 
 ### Joint glitch and merger estimation
 
-Add `--joint_weight 1 --waveform_models complex radial real` to the mixed
-training command with both injection files. Use the same flags for replay.
-Repeat with weight zero in a fresh directory to isolate the paired penalty.
+Add `--joint_weight 1 --waveform_models complex radial real` to mixed training.
+Repeat with weight zero to isolate the penalty. Use fresh directories for
+each run and the same model flags for replay. Subtract only the glitch G.
+Its time taper preserves ±11.7 ms and falls to zero by ±31.25 ms before
+projection back onto positive frequencies. The merger head is auxiliary.
 
-The shared convolutional network predicts two complex spectra. A smooth time
-window on the glitch head keeps the central ±11.7 ms and tapers to zero by
-±31.25 ms before projecting back onto positive frequencies. The merger head
-is auxiliary. Subtract only the glitch from the original measurement.
+Compare x and x+s with a random training merger s whitened for the recipient
+and scaled to norm 6–24 with independent phase. Cycle through ordinary and
+amplified (2–12 times) synthetic glitches, backgrounds and real triggers.
+Combine supervised glitch error, merger error (weight 0.2) and `joint_weight`
+times ‖G(x+s)−G(x)‖²/‖s‖². On real triggers supervise the change in merger
+prediction using s. Check `power512` too since zero subtraction preserves s.
 
-Each update compares x and x+s with a randomly drawn training merger s,
-whitened for the recipient and scaled to norm 6–24 with independent phase.
-Cycle through ordinary and amplified (2–12 times) synthetic glitches,
-background alone and real triggers. Only synthetic pairs have known absolute
-targets. On real pairs train the change in merger prediction to reproduce s.
-The loss combines supervised glitch error, relative merger error (weight 0.2)
-and `joint_weight` times ‖G(x+s)−G(x)‖²/‖s‖² for the glitch estimator G.
-This last term measures squared signal distortion. Check `power512` alongside
-gain and distortion, since zero subtraction preserves every signal.
+Optionally add `--noise_pair` to train and replay. For a real trigger x and
+off-centre background b from the same recording, train G((x+b)/√2) towards
+(x−b)/√2. Divide mean squared bin error by input RMS floored at one. If the
+two noise windows are exchangeable given the glitch, their difference has
+zero conditional mean given the sum. Trigger selection and changing detector
+noise can bias this [noisy target](https://proceedings.mlr.press/v80/lehtinen18a.html).
 
 ### Comparing at the same signal preservation
 
