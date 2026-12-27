@@ -91,6 +91,22 @@ absent from training. Background measures the energy removed by the estimator
 relative to input energy. Real measures remaining energy on the original trigger.
 Pass `--injections` as below for signal preservation on those triggers.
 
+Generate independent merger injections locally with LALSuite.
+
+```sh
+uv pip install lalsuite
+python -m scripts.simulate_mergers validation validation.npz
+python -m scripts.simulate_mergers train training.npz
+```
+
+Add `--injections validation.npz` to the waveform command. Repeat in a new output
+directory with `--train_injections training.npz` as well. Each background cycles
+through noise, glitch, merger and overlap over four epochs, keeping updates fixed.
+The target is the glitch alone. For zero targets, divide error by the paired
+merger energy. Each merger has whitened time-domain norm 12. `overlap` measures
+glitch error with a merger present. Check `overlap_gain` and `overlap_distortion`
+on those mixtures separately from `gain` and `distortion` on real triggers.
+
 ## Subtraction and signal preservation
 
 The native spectrum has 513 bins at 8 Hz spacing. A shared training RMS per bin

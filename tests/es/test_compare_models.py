@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-import scripts.compare_models as transformer_ablate
+from scripts import compare_models
 from scripts.compare_models import _build_grid, _extract_metrics, build_arg_parser
 
 
@@ -190,9 +190,9 @@ def test_transformer_ablation_main_writes_alignment_columns_and_values(
             "overlap": 1.3,
         }
 
-    monkeypatch.setattr(transformer_ablate, "_run_one", _fake_run_one)
+    monkeypatch.setattr(compare_models, "_run_one", _fake_run_one)
     outdir = tmp_path / "ablate"
-    transformer_ablate.main(
+    compare_models.main(
         [
             "--outdir",
             str(outdir),
@@ -292,19 +292,37 @@ def test_waveform_reconstruction(correction):
         assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
+def test_training_targets_exclude_signals():
+    import torch
+
+    noise, glitch = torch.randn(2, 8, 513, dtype=torch.complex64)
+    signal = torch.randn(2, 513, dtype=torch.complex64)
+    x, target, scale = compare_models._training_cases(noise, glitch, signal)
+    assert x.shape == target.shape == (4, 8, 513)
+    torch.testing.assert_close(x[0], noise + glitch)
+    torch.testing.assert_close(x[2], noise)
+    for k in (0, 2):
+        torch.testing.assert_close(x[k+1], x[k] + signal.repeat(4, 1))
+        torch.testing.assert_close(target[k], target[k+1])
+        torch.testing.assert_close(scale[k], scale[k+1])
+    torch.testing.assert_close(target[0], glitch)
+    assert not target[2:].any()
+    torch.testing.assert_close(scale[2], signal.abs().square().sum(1).repeat(4))
+
+
 def test_waveform_comparison(tmp_path, raw_catalogue):
     import numpy as np
     import torch
 
     args = ["--datadir", str(raw_catalogue), "--outdir", str(tmp_path), "--waveform_seeds", "7",
             "--sgd_epochs", "1", "--sgd_warmup_steps", "0"]
-    transformer_ablate.main(args)
+    compare_models.main(args)
     report = json.loads((tmp_path / "waveforms.json").read_text())
     assert report["split"] == "validation"
     ids = report["events"]
     signals = tmp_path / "signals.npz"
     np.savez(signals, event_ids=ids, strain_fd=np.ones((len(ids), 513), dtype=np.complex64))
-    transformer_ablate.main([*args, "--injections", str(signals)])
+    compare_models.main([*args, "--injections", str(signals)])
     models = json.loads((tmp_path / "waveforms.json").read_text())["models"]
     assert len(models) == 7
     for key, row in models.items():
@@ -313,8 +331,30 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
         if key.endswith("_7"):
             ckpt = torch.load(tmp_path / f"{key}.pt", weights_only=True)
             assert ckpt["manifest_hash"] == report["manifest_hash"]
-    for field in ("single", "double", "curved", "real", "gain"):
+    for field in ("single", "double", "curved", "real", "gain", "overlap", "overlap_gain"):
         np.testing.assert_allclose(models["unchanged"]["scores"][field], 1, atol=1e-5)
+    np.testing.assert_allclose(models["unchanged"]["scores"]["overlap_distortion"], 0, atol=1e-5)
+
+    from antiglitch.cvnn.es.loaders import make_dataloaders
+    train, _ = make_dataloaders(torch.device("cpu"), 16, 0, datadir=raw_catalogue, seed=123, target_kind="param5")
+    training = tmp_path / "training.npz"
+    with pytest.raises(ValueError, match="ordered"):
+        compare_models.main([*args, "--train_injections", str(signals)])
+    train_ids = train.dataset.event_ids
+    spectra = np.zeros((len(train_ids), 513), dtype=np.complex64)
+    np.savez(training, event_ids=train_ids, strain_fd=spectra)
+    with pytest.raises(ValueError, match="in-band energy"):
+        compare_models.main([*args, "--train_injections", str(training)])
+    spectra[:, 1:-1] = 1j
+    np.savez(training, event_ids=train_ids, strain_fd=spectra)
+    compare_models.main([*args, "--train_injections", str(training), "--injections", str(signals)])
+    mixed = json.loads((tmp_path / "waveforms.json").read_text())
+    assert mixed["training_cases"] == 4 and mixed["n_train"] == report["n_train"]
+    for key, row in mixed["models"].items():
+        if key.endswith("_7"):
+            assert np.isfinite(row["loss"]).all() and row["loss"] != models[key]["loss"]
+        else:
+            assert row == models[key]
 
 
 def test_phase_grid_uses_shared_optimizer_and_distinct_models(tmp_path, monkeypatch, raw_catalogue):
@@ -332,10 +372,10 @@ def test_phase_grid_uses_shared_optimizer_and_distinct_models(tmp_path, monkeypa
             assert cmd[1] == "scripts/eval_static.py"
             eval_static.main([*cmd[2:], "--datadir", str(raw_catalogue)])
 
-    monkeypatch.setattr(transformer_ablate, "_run", run)
-    transformer_ablate.main(["--phase_comparison", "--outdir", str(tmp_path),
-                             "--sgd_epochs", "1", "--sgd_max_train_batches", "1",
-                             "--train_batch_size", "2"])
+    monkeypatch.setattr(compare_models, "_run", run)
+    compare_models.main(["--phase_comparison", "--outdir", str(tmp_path),
+                         "--sgd_epochs", "1", "--sgd_max_train_batches", "1",
+                         "--train_batch_size", "2"])
     rows = json.loads((tmp_path / "ablation_results.json").read_text())["rows"]
     roles = {row["model_name"]: row["phase_role"] for row in rows}
     assert roles["phase_equivariant"] == "primary"
@@ -367,8 +407,8 @@ def test_paired_comparison_uses_event_differences(tmp_path):
                   for j, v in enumerate(values)]
         file = root / "subtraction.json"
         file.write_text(json.dumps({"events": events, "manifest_hash": "abc"}))
-    transformer_ablate._paired_differences(rows)
+    compare_models._paired_differences(rows)
     assert rows[1]["median_delta_vs_real"] == rows[1]["delta_ci_high"] == -.25
     file.write_text(json.dumps({"events": events[::-1], "manifest_hash": "abc"}))
     with pytest.raises(ValueError):
-        transformer_ablate._paired_differences(rows)
+        compare_models._paired_differences(rows)

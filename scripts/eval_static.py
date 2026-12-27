@@ -107,7 +107,7 @@ def load_injections(path, ids):
     with np.load(path, allow_pickle=False) as archive:
         signal = archive["strain_fd"]
         if not np.array_equal(archive["event_ids"], ids) or signal.shape != (len(ids), 513):
-            raise ValueError("Expected one ordered 513-bin spectrum per evaluation event")
+            raise ValueError("Expected one ordered 513-bin spectrum per event")
         if not np.iscomplexobj(signal) or not np.isfinite(signal).all():
             raise ValueError("Injection spectra must be complex and finite")
         return torch.as_tensor(signal, dtype=torch.complex64)

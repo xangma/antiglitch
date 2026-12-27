@@ -13,6 +13,11 @@ glitches and measure how subtraction affects overlapping signals.
   The latter share synthetic fixtures with child processes. Use
   `python -m pytest -q` and `ruff check --select E9,F antiglitch bin scripts tests`.
   Replayed saved waveform predictions with the public package.
-- Follow the README waveform command with paired validation injections.
-  Reserve calibration and test for frozen choices. The next experiment should
-  address signal preservation.
+- `scripts/compare_models.py` now supports optional independent training
+  injections. Reuse `load_injections` and `signal_response` in `scripts/eval_static.py`
+  to enforce event order and measure signal transfer on paired inputs. Keep
+  optimizer steps fixed across the original and mixed training objectives.
+  Use the README commands for `scripts/simulate_mergers.py` and the comparison.
+  Checked training targets, input order and control scores with
+  `python -m pytest -q tests/es/test_compare_models.py`. Reserve calibration and
+  test for frozen choices.

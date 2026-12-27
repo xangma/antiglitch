@@ -3,14 +3,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-
-import numpy as np
 import subprocess
 import sys
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -102,6 +102,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     modes.add_argument("--waveform_seeds", type=int, nargs="+", help="Compare waveform estimators at these seeds")
     ap.add_argument("--datadir", default="data", help="Snippet folder for waveform comparison")
     ap.add_argument("--injections", help="Optional paired validation signals for waveform comparison")
+    ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
     modes.add_argument(
         "--phase_comparison", nargs="?", const="all", choices=("primary", "all"),
         help="Run the equivariant, hybrid and real CNNs (primary) or all seven models (default).",
@@ -384,24 +385,46 @@ def _row_from_cfg(
     }
 
 
-def _train_waveform(args, seed, model, x, fit, target):
+def _training_cases(noise, glitch, signal=None):
+    """Keep the target restricted to the glitch, even when a signal overlaps it."""
+    import torch
+
+    energy = glitch.abs().square().sum(1)
+    if signal is None:
+        return (noise + glitch)[None], glitch[None], energy[None]
+    signal = signal.repeat(4, 1)
+    zero = torch.zeros_like(glitch)
+    # Use the paired signal energy as the penalty scale where there is no glitch.
+    scale = signal.abs().square().sum(1)
+    return (
+        torch.stack((noise + glitch, noise + glitch + signal, noise, noise + signal)),
+        torch.stack((glitch, glitch, zero, zero)),
+        torch.stack((energy, energy, scale, scale)),
+    )
+
+
+def _train_waveform(args, seed, model, x, fit, target, reference):
     import torch
     from antiglitch.cvnn.es.sgd_trainer import _warmup_cosine_lr_lambda
 
     rng = torch.Generator(device=x.device).manual_seed(seed)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.sgd_lr, weight_decay=args.sgd_weight_decay)
-    steps = args.sgd_epochs * ((len(x) - 1) // args.train_batch_size + 1)
+    cases, rows, _ = x.shape
+    sources = rows // 4
+    steps = args.sgd_epochs * ((rows - 1) // args.train_batch_size + 1)
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: _warmup_cosine_lr_lambda(
         step, total_steps=steps, warmup_steps=args.sgd_warmup_steps))
     history = []
-    for _ in range(args.sgd_epochs):
+    for epoch in range(args.sgd_epochs):
         errors = []
-        order = torch.randperm(len(x), device=x.device, generator=rng)
+        order = torch.randperm(rows, device=x.device, generator=rng)
         for ix in order.split(args.train_batch_size):
+            # One case per window per epoch. Cycle every window through all cases.
+            case = (ix // sources + ix % sources + epoch) % cases
             rot = torch.exp(2j * torch.pi * torch.rand(len(ix), 1, device=x.device, generator=rng))
             optimizer.zero_grad(set_to_none=True)
-            pred = model(x[ix] * rot, fit[ix] * rot)
-            loss = (pred - target[ix] * rot).abs().square().sum(1) / target[ix].abs().square().sum(1)
+            pred = model(x[case, ix] * rot, fit[case, ix] * rot)
+            loss = (pred - target[case, ix] * rot).abs().square().sum(1) / reference[case, ix]
             loss.mean().backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.sgd_grad_clip, error_if_nonfinite=True)
             optimizer.step()
@@ -428,9 +451,19 @@ def _compare_waveforms(args, outdir):
     ds = val.dataset
     if set(train.dataset.group_ids) & set(ds.group_ids):
         raise ValueError("Training and validation groups overlap")
-    noise, target, freqs, weight = waveform_examples(train.dataset, device)
-    x = noise + target
-    fit = bank_estimate(x, freqs, weight)
+
+    def whitened(path, dataset, inv):
+        strain = load_injections(path, dataset.event_ids).to(device) * inv[:len(dataset)]
+        strain[:, [0, -1]] = 0
+        power = strain.abs().square().sum(1)
+        if not (torch.isfinite(power) & (power > 0)).all():
+            raise ValueError("Each injection needs finite positive in-band energy")
+        return strain
+
+    noise, glitch, freqs, weight = waveform_examples(train.dataset, device)
+    training = whitened(args.train_injections, train.dataset, weight) if args.train_injections else None
+    x, target, reference = _training_cases(noise, glitch, training)
+    fit = torch.stack([bank_estimate(case, freqs, weight) for case in x])
     background, truth, _, inv = waveform_examples(ds, device)
     n = len(ds)
     real = torch.as_tensor(ds.X_raw, device=device).clone()
@@ -439,22 +472,23 @@ def _compare_waveforms(args, outdir):
     curved = truth[:2*n] * torch.exp(3j * (freqs / 300).square())
     data = [background + truth, background[:2*n] + curved, background[:n], real]
     if args.injections:
-        signal = load_injections(args.injections, ds.event_ids).to(device) * inv[:n]
-        signal[:, [0, -1]] = 0
-        data.append(real + signal)
+        signal = whitened(args.injections, ds, inv)
+        repeated = signal.repeat(4, 1)
+        data.extend((real + signal, data[0] + repeated))
     observed = torch.cat(data)
     weights = inv[:n].repeat(len(observed)//n, 1)
     base = bank_estimate(observed, freqs, weights)
-    report = dict(n_train=len(x), manifest_hash=ds.manifest_hash, split=ds.split, events=ds.event_ids.tolist(),
+    report = dict(n_train=len(noise), training_cases=len(x), manifest_hash=ds.manifest_hash,
+                  split=ds.split, events=ds.event_ids.tolist(),
                   groups=ds.group_ids.tolist(), options=vars(args), models={})
 
     def score(name, pred, **info):
         def energy(y):
             return y.abs().square().sum(1)
 
-        labels = torch.cat([truth, curved])
-        estimates, removed, centre, *injected = pred.split([len(labels), n, n] + ([n] if args.injections else []))
-        error = energy(estimates - labels) / energy(labels)
+        estimates, extrapolation, removed, centre, *injected = pred.split([len(d) for d in data])
+        error = torch.cat((energy(estimates - truth) / energy(truth),
+                           energy(extrapolation - curved) / energy(curved)))
         single, double, extrapolated = error.view(3, 2, n).mean(1)
         clean = real - centre
         metrics = dict(single=single, double=double, curved=extrapolated,
@@ -462,6 +496,10 @@ def _compare_waveforms(args, outdir):
                        real=energy(clean) / energy(real))
         if args.injections:
             metrics["gain"], metrics["distortion"] = signal_response(clean, real + signal - injected[0], signal)
+            gain, distortion = signal_response(data[0] - estimates, data[-1] - injected[1], repeated)
+            metrics["overlap"] = (energy(injected[1] - truth) / energy(truth)).view(4, n).mean(0)
+            metrics["overlap_gain"] = gain.view(4, n).mean(0)
+            metrics["overlap_distortion"] = distortion.view(4, n).mean(0)
         report["models"][name] = dict(**info, scores={k: v.tolist() for k, v in metrics.items()})
         print(name, {k: round(float(v.median()), 5) for k, v in metrics.items()}, flush=True)
 
@@ -473,7 +511,7 @@ def _compare_waveforms(args, outdir):
             name = ("complex" if complex_conv else "real") + ("_correction" if correction else "_direct")
             torch.manual_seed(seed)
             model = WaveformCNN(complex_conv=complex_conv, correction=correction).to(device)
-            history = _train_waveform(args, seed, model, x, fit, target)
+            history = _train_waveform(args, seed, model, x, fit, target, reference)
             key = f"{name}_{seed}"
             torch.save(dict(model_state=model.state_dict(), correction=correction, complex_conv=complex_conv,
                             manifest_hash=ds.manifest_hash, seed=seed), outdir / f"{key}.pt")
@@ -491,7 +529,7 @@ def main(argv: list[str] | None = None) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     if args.waveform_seeds:
         return _compare_waveforms(args, outdir)
-    if args.injections or args.datadir != "data":
+    if args.injections or args.train_injections or args.datadir != "data":
         raise ValueError("Use --waveform_seeds for custom data and injections")
     grid = _build_grid(args)
     rows: list[dict[str, Any]] = []
