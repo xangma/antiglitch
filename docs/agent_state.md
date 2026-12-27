@@ -60,9 +60,9 @@ Resolve archive mismatches before expanding the sample. Reserve the final split.
 
 Preserve mergers on loud triggers. Extended `WaveformCNN` and `_train_waveform`
 with two heads and a paired penalty checked against `signal_response`.
-Ran the README joint comparison on CUDA with seeds 123–127, replayed fresh
-validation mergers, checked the scores independently on CPU and kept test
-data reserved. Ran pytest on the comparison and parity suites and Ruff E9/F.
-Reuse `waveform_examples` in `_joint_loss` for noisy real targets. Repeat with
-`--noise_pair` and compare removal and distortion by class against the same
-models without it. Check the off-centre noise assumption on training sources.
+Ran the README joint comparison on CUDA with seeds 123–127. Replayed fresh
+validation mergers, checked scores and waveform examples on CPU and refit
+matched strengths within bootstrap draws. Calibration and test remain reserved.
+Reused `waveform_examples` in `_joint_loss` for noisy targets. Ran comparison
+and parity pytest suites and Ruff E9/F. Submitted the same run with `--noise_pair`.
+Check exit and noise diagnostics. Compare by class and original power (P > 2).
