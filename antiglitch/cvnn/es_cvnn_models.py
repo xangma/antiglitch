@@ -1013,13 +1013,16 @@ class GlitchParamEncoder(nn.Module):
 class WaveformCNN(nn.Module):
     """Predict the full glitch, optionally as a correction to a fixed analytic fit."""
 
-    def __init__(self, *, complex_conv: bool, correction: bool):
+    def __init__(self, *, complex_conv: bool, correction: bool, radial: bool = False):
         super().__init__()
+        if radial and complex_conv:
+            raise ValueError("The radial control uses unconstrained real filters")
+        self.radial = radial
         self.complex_conv, self.correction = complex_conv, correction
         width, channels, dtype = (17, 1, torch.complex64) if complex_conv else (24, 2, torch.float32)
         sizes = [channels * (1 + correction), *([width] * 6), channels]
         self.layers = nn.ModuleList(
-            nn.Conv1d(a, b, 5, padding=2*d, dilation=d, bias=not complex_conv, dtype=dtype)
+            nn.Conv1d(a, b, 5, padding=2*d, dilation=d, bias=not (complex_conv or radial), dtype=dtype)
             for a, b, d in zip(sizes[:-1], sizes[1:], (1, 2, 4, 8, 4, 2, 1), strict=True)
         )
 
@@ -1032,7 +1035,11 @@ class WaveformCNN(nn.Module):
             z = torch.cat((z.real, z.imag), 1)
         for layer in self.layers[:-1]:
             z = layer(z)
-            z = z * torch.sigmoid(z.abs()) if self.complex_conv else F.silu(z)
+            if self.radial:
+                magnitude = torch.linalg.vector_norm(z.unflatten(1, (2, -1)), dim=1)
+                z = z * magnitude.sigmoid().repeat(1, 2, 1)
+            else:
+                z = z * torch.sigmoid(z.abs()) if self.complex_conv else F.silu(z)
         z = self.layers[-1](z)
         pred = z[:, 0] if self.complex_conv else torch.complex(z[:, 0], z[:, 1])
         return F.pad(pred + fit[:, 1:-1] if self.correction else pred, (1, 1))

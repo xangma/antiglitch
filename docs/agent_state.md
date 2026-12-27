@@ -21,3 +21,17 @@ glitches and measure how subtraction affects overlapping signals.
   draws across methods. Use 20,000 draws and the 2.5th and 97.5th percentiles.
   Check broader signal families before using the reserved calibration and test
   partitions.
+
+## Matching signal preservation
+
+Reuse `_compare_waveforms` and `signal_response` to compare archived estimates
+at fixed mean gain or distortion. Replaying frozen weights keeps model selection
+separate from the new injections. Vary the mass ranges in
+`scripts/simulate_mergers.py` to check transfer beyond the training population.
+The radial control in `WaveformCNN` retains magnitude gating and removes
+biases while allowing unconstrained real filters. The replay and group holdout
+tests in `tests/es/test_compare_models.py` check scale selection and identity.
+Run the README replay on the original validation injections first. Keep the
+resulting fractions fixed for new mergers and report the achieved response.
+Checked the comparison, parity, transformer and loader suites with pytest,
+Ruff E9/F and the simulator with lighter and heavier binary masses.

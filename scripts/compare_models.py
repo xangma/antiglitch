@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -103,6 +104,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--datadir", default="data", help="Snippet folder for waveform comparison")
     ap.add_argument("--injections", help="Optional paired validation signals for waveform comparison")
     ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
+    ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
+    ap.add_argument("--waveform_models", nargs="+", choices=("real", "complex", "radial"))
+    ap.add_argument("--match_reference", help="Freeze subtraction strengths from a prior validation replay")
     modes.add_argument(
         "--phase_comparison", nargs="?", const="all", choices=("primary", "all"),
         help="Run the equivariant, hybrid and real CNNs (primary) or all seven models (default).",
@@ -434,6 +438,30 @@ def _train_waveform(args, seed, model, x, fit, target, reference):
     return history
 
 
+def _matched_scores(scores, groups, reference=None):
+    """Estimate a subtraction fraction outside each event group, separately per model and seed."""
+    _, index = np.unique(groups, return_inverse=True)
+    count = np.bincount(index)
+    if len(count) < 2:
+        raise ValueError("Matching requires at least two independent validation groups")
+    scores = {k: np.asarray(v, dtype=float) for k, v in scores.items()}
+    ref = scores if reference is None else reference
+    result = {}
+    for key, cost in (("gain90", 1 - np.asarray(ref["overlap_gain"])),
+                      ("distortion10", ref["overlap_distortion"])):
+        means = np.bincount(index, weights=cost) / count
+        held_out = (means.sum() - means[index]) / (len(count) - 1)
+        a = 0.1 / np.maximum(held_out, 0.1)
+        # ||a p - g||² / ||g||² interpolates the full error with a quadratic correction.
+        error = 1 + a * (scores["overlap"] - 1) - a * (1 - a) * scores["overlap_power"]
+        row = dict(strength=a, overlap=error)
+        for prefix in ("", "overlap_"):
+            row[prefix + "gain"] = 1 - a * (1 - scores[prefix + "gain"])
+            row[prefix + "distortion"] = a * scores[prefix + "distortion"]
+        result[key] = {k: v.tolist() for k, v in row.items()}
+    return result
+
+
 def _compare_waveforms(args, outdir):
     """Train for a fixed budget. Only evaluate the final weights on validation."""
     import torch
@@ -445,6 +473,10 @@ def _compare_waveforms(args, outdir):
         raise ValueError("Waveform comparison requires positive epochs, batch size and gradient clip")
     if len(set(args.waveform_seeds)) != len(args.waveform_seeds):
         raise ValueError("Use distinct waveform seeds")
+    if args.replay_dir and (args.train_injections or (outdir / "waveforms.json").exists()):
+        raise ValueError("Replay needs a fresh report path and no training injections")
+    if args.match_reference and not (args.replay_dir and args.injections):
+        raise ValueError("Use a matching reference with replay and validation injections")
     device = torch.device(args.device)
     train, val = make_dataloaders(device, args.train_batch_size, 0, seed=123,
                                   target_kind="param5", datadir=args.datadir)
@@ -460,11 +492,12 @@ def _compare_waveforms(args, outdir):
             raise ValueError("Each injection needs finite positive in-band energy")
         return strain
 
-    noise, glitch, freqs, weight = waveform_examples(train.dataset, device)
-    training = whitened(args.train_injections, train.dataset, weight) if args.train_injections else None
-    x, target, reference = _training_cases(noise, glitch, training)
-    fit = torch.stack([bank_estimate(case, freqs, weight) for case in x])
-    background, truth, _, inv = waveform_examples(ds, device)
+    if not args.replay_dir:
+        noise, glitch, freqs, weight = waveform_examples(train.dataset, device)
+        training = whitened(args.train_injections, train.dataset, weight) if args.train_injections else None
+        x, target, reference = _training_cases(noise, glitch, training)
+        fit = torch.stack([bank_estimate(case, freqs, weight) for case in x])
+    background, truth, freqs, inv = waveform_examples(ds, device)
     n = len(ds)
     real = torch.as_tensor(ds.X_raw, device=device).clone()
     real[:, [0, -1]] = 0
@@ -478,9 +511,15 @@ def _compare_waveforms(args, outdir):
     observed = torch.cat(data)
     weights = inv[:n].repeat(len(observed)//n, 1)
     base = bank_estimate(observed, freqs, weights)
-    report = dict(n_train=len(noise), training_cases=len(x), manifest_hash=ds.manifest_hash,
-                  split=ds.split, events=ds.event_ids.tolist(),
+    report = dict(manifest_hash=ds.manifest_hash, split=ds.split, events=ds.event_ids.tolist(),
                   groups=ds.group_ids.tolist(), options=vars(args), models={})
+    if not args.replay_dir:
+        report.update(n_train=len(noise), training_cases=len(x))
+    frozen = None
+    if args.match_reference:
+        frozen = json.loads(Path(args.match_reference).read_text())
+        if any(frozen[k] != report[k] for k in ("manifest_hash", "split", "events", "groups")):
+            raise ValueError("Matching reference must use the same ordered validation groups")
 
     def score(name, pred, **info):
         def energy(y):
@@ -498,28 +537,48 @@ def _compare_waveforms(args, outdir):
             metrics["gain"], metrics["distortion"] = signal_response(clean, real + signal - injected[0], signal)
             gain, distortion = signal_response(data[0] - estimates, data[-1] - injected[1], repeated)
             metrics["overlap"] = (energy(injected[1] - truth) / energy(truth)).view(4, n).mean(0)
+            metrics["overlap_power"] = (energy(injected[1]) / energy(truth)).view(4, n).mean(0)
             metrics["overlap_gain"] = gain.view(4, n).mean(0)
             metrics["overlap_distortion"] = distortion.view(4, n).mean(0)
-        report["models"][name] = dict(**info, scores={k: v.tolist() for k, v in metrics.items()})
+        scores = {k: v.tolist() for k, v in metrics.items()}
+        if args.injections and len(set(ds.group_ids)) > 1:
+            ref = frozen["models"][name]["scores"] if frozen is not None else None
+            info["matched"] = _matched_scores(scores, ds.group_ids, ref)
+        report["models"][name] = dict(**info, scores=scores)
         print(name, {k: round(float(v.median()), 5) for k, v in metrics.items()}, flush=True)
 
     score("unchanged", torch.zeros_like(base))
     score("analytic", base)
     score("analytic_twice", base + bank_estimate(observed - base, freqs, weights))
+    variants = args.waveform_models or ("real", "complex")
     for seed in args.waveform_seeds:
-        for correction, complex_conv in product((False, True), repeat=2):
-            name = ("complex" if complex_conv else "real") + ("_correction" if correction else "_direct")
+        for correction, variant in product((False, True), dict.fromkeys(variants)):
+            name = variant + ("_correction" if correction else "_direct")
+            complex_conv = variant == "complex"
             torch.manual_seed(seed)
-            model = WaveformCNN(complex_conv=complex_conv, correction=correction).to(device)
-            history = _train_waveform(args, seed, model, x, fit, target, reference)
+            model = WaveformCNN(complex_conv=complex_conv, correction=correction, radial=variant == "radial").to(device)
             key = f"{name}_{seed}"
-            torch.save(dict(model_state=model.state_dict(), correction=correction, complex_conv=complex_conv,
-                            manifest_hash=ds.manifest_hash, seed=seed), outdir / f"{key}.pt")
+            metadata = dict(correction=correction, complex_conv=complex_conv, manifest_hash=ds.manifest_hash, seed=seed)
+            if model.radial:
+                metadata["radial"] = True
+            path = Path(args.replay_dir or outdir) / f"{key}.pt"
+            if args.replay_dir:
+                ckpt = torch.load(path, map_location=device, weights_only=True)
+                if any(ckpt[k] != v for k, v in metadata.items()):
+                    raise ValueError(f"Checkpoint metadata mismatch for {key}")
+                model.load_state_dict(ckpt["model_state"])
+                history = []
+            else:
+                history = _train_waveform(args, seed, model, x, fit, target, reference)
+                torch.save(dict(model_state=model.state_dict(), **metadata), path)
+            digest = sha256(path.read_bytes()).hexdigest()
+            if frozen is not None and frozen["models"][key].get("checkpoint_sha256") != digest:
+                raise ValueError(f"Matching reference uses different weights for {key}")
             model.eval()
             with torch.no_grad():
                 pred = torch.cat([model(a, b) for a, b in zip(observed.split(64), base.split(64), strict=True)])
             count = sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters())
-            score(key, pred, loss=history, parameters=count)
+            score(key, pred, loss=history, parameters=count, checkpoint_sha256=digest)
     (outdir / "waveforms.json").write_text(json.dumps(report, indent=2, allow_nan=False))
 
 
@@ -529,7 +588,8 @@ def main(argv: list[str] | None = None) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     if args.waveform_seeds:
         return _compare_waveforms(args, outdir)
-    if args.injections or args.train_injections or args.datadir != "data":
+    if any((args.injections, args.train_injections, args.replay_dir, args.match_reference,
+            args.waveform_models, args.datadir != "data")):
         raise ValueError("Use --waveform_seeds for custom data and injections")
     grid = _build_grid(args)
     rows: list[dict[str, Any]] = []

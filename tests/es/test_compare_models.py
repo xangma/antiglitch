@@ -280,8 +280,10 @@ def test_waveform_reconstruction(correction):
 
     x, h = torch.randn(2, 3, 513, dtype=torch.complex64)
     rot = torch.exp(torch.tensor(0.71j))
-    for complex_conv in (False, True):
-        model = WaveformCNN(complex_conv=complex_conv, correction=correction)
+    for complex_conv, radial in ((False, False), (True, False), (False, True)):
+        model = WaveformCNN(complex_conv=complex_conv, correction=correction, radial=radial)
+        if radial:
+            assert all(layer.bias is None and not layer.weight.is_complex() for layer in model.layers)
         y = model(x, h)
         assert y.shape == x.shape and not y[:, [0, -1]].any()
         if not correction:
@@ -310,11 +312,30 @@ def test_training_targets_exclude_signals():
     torch.testing.assert_close(scale[2], signal.abs().square().sum(1).repeat(4))
 
 
+def test_preservation_matching_holds_out_whole_groups():
+    import numpy as np
+
+    groups = ["a", "a", "b", "c"]
+    p = np.array([1j, 2, 1 + 2j, 0])
+    scores = dict(overlap=abs(p - 1)**2, overlap_power=abs(p)**2, overlap_gain=[0, 0, .8, .6],
+                  overlap_distortion=[1, 1, .3, .7], gain=[.5]*4, distortion=[.8]*4)
+    matched = compare_models._matched_scores(scores, groups)
+    a = np.asarray(matched["gain90"]["strength"])
+    np.testing.assert_allclose(a, [.1/.3, .1/.3, .1/.7, .1/.6])
+    np.testing.assert_allclose(matched["gain90"]["overlap"], abs(a*p - 1)**2)
+    np.testing.assert_allclose(matched["distortion10"]["strength"][:2], .2)
+    shifted = dict(scores, overlap_gain=[.99]*4)
+    replay = compare_models._matched_scores(shifted, groups, scores)
+    np.testing.assert_allclose(replay["gain90"]["overlap_gain"], 1 - .01*a)
+    assert compare_models._matched_scores(shifted, groups)["gain90"]["strength"] == [1.]*4
+
+
 def test_waveform_comparison(tmp_path, raw_catalogue):
     import numpy as np
     import torch
 
     args = ["--datadir", str(raw_catalogue), "--outdir", str(tmp_path), "--waveform_seeds", "7",
+            "--waveform_models", "real", "complex", "radial",
             "--sgd_epochs", "1", "--sgd_warmup_steps", "0"]
     compare_models.main(args)
     report = json.loads((tmp_path / "waveforms.json").read_text())
@@ -324,7 +345,7 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
     np.savez(signals, event_ids=ids, strain_fd=np.ones((len(ids), 513), dtype=np.complex64))
     compare_models.main([*args, "--injections", str(signals)])
     models = json.loads((tmp_path / "waveforms.json").read_text())["models"]
-    assert len(models) == 7
+    assert len(models) == 9
     for key, row in models.items():
         assert row["scores"]["single"] == report["models"][key]["scores"]["single"]
         assert np.isfinite(list(row["scores"].values())).all()
@@ -334,6 +355,17 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
     for field in ("single", "double", "curved", "real", "gain", "overlap", "overlap_gain"):
         np.testing.assert_allclose(models["unchanged"]["scores"][field], 1, atol=1e-5)
     np.testing.assert_allclose(models["unchanged"]["scores"]["overlap_distortion"], 0, atol=1e-5)
+
+    replay = tmp_path / "replay"
+    replay_args = [*args, "--injections", str(signals), "--replay_dir", str(tmp_path),
+                   "--outdir", str(replay), "--match_reference", str(tmp_path / "waveforms.json")]
+    compare_models.main(replay_args)
+    rescored = json.loads((replay / "waveforms.json").read_text())["models"]
+    assert not list(replay.glob("*.pt"))
+    for name in models:
+        assert rescored[name]["matched"] == models[name]["matched"]
+    with pytest.raises(ValueError, match="fresh report"):
+        compare_models.main(replay_args)
 
     from antiglitch.cvnn.es.loaders import make_dataloaders
     train, _ = make_dataloaders(torch.device("cpu"), 16, 0, datadir=raw_catalogue, seed=123, target_kind="param5")
@@ -349,6 +381,9 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
     np.savez(training, event_ids=train_ids, strain_fd=spectra)
     compare_models.main([*args, "--train_injections", str(training), "--injections", str(signals)])
     mixed = json.loads((tmp_path / "waveforms.json").read_text())
+    with pytest.raises(ValueError, match="different weights"):
+        compare_models.main([*replay_args, "--outdir", str(tmp_path / "mismatch"),
+                             "--match_reference", str(replay / "waveforms.json")])
     assert mixed["training_cases"] == 4 and mixed["n_train"] == report["n_train"]
     for key, row in mixed["models"].items():
         if key.endswith("_7"):

@@ -8,13 +8,13 @@ import numpy as np
 from scipy.signal.windows import tukey
 
 
-def simulate(event_ids, invasd, seed):
+def simulate(event_ids, invasd, seed, *, primary=(25, 60), secondary=(15, 25)):
     if invasd.shape != (len(event_ids), 513):
         raise ValueError("Expected a 513-bin inverse ASD per event")
     rng = np.random.default_rng(seed)
     spectra, params = [], []
     for weight in invasd:
-        m1, m2 = rng.uniform(25, 60), rng.uniform(15, 25)
+        m1, m2 = rng.uniform(*primary), rng.uniform(*secondary)
         s1, s2 = rng.uniform(-0.5, 0.5, 2)
         phase, inc = rng.uniform(0, 2*np.pi), np.arccos(rng.uniform(-1, 1))
         shift = rng.integers(-81, 82)

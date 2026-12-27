@@ -107,6 +107,29 @@ merger energy. Each merger has whitened time-domain norm 12. `overlap` measures
 glitch error with a merger present. Check `overlap_gain` and `overlap_distortion`
 on those mixtures separately from `gain` and `distortion` on real triggers.
 
+### Comparing at the same signal preservation
+
+Replay a training directory with its original seeds and a fresh output path.
+
+```sh
+python scripts/compare_models.py --waveform_seeds 123 124 125 126 127 --device cuda --replay_dir runs/waveforms --injections validation.npz --outdir runs/reference
+```
+
+For each model and seed, `matched` gives two ways to scale the predicted glitch
+before subtraction. On synthetic overlaps, `gain90` targets 90% mean gain and
+`distortion10` targets 10% mean relative distortion. The subtraction fraction
+is 0.1 divided by mean lost gain or distortion, capped at one. Each event
+uses the other validation groups, with equal weight per group. These targets
+describe averages. Inspect achieved values and individual losses.
+
+For new injections on the same events, repeat the replay in a fresh directory
+with `--match_reference runs/reference/waveforms.json` to keep those fractions
+fixed. The command verifies event order, identity and checkpoint hashes.
+
+Use `--waveform_models radial` to train or replay a real CNN with paired
+magnitude gates and bias-free real filters. It shares the complex model's
+activation while relaxing the constraints on real and imaginary mixing.
+
 ## Subtraction and signal preservation
 
 The native spectrum has 513 bins at 8 Hz spacing. A shared training RMS per bin
