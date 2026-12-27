@@ -104,6 +104,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--datadir", default="data", help="Snippet folder for waveform comparison")
     ap.add_argument("--injections", help="Optional paired validation signals for waveform comparison")
     ap.add_argument("--train_injections", help="Independent training signals for four-way waveform mixtures")
+    ap.add_argument("--joint_weight", type=float, help="Joint glitch and merger heads with this paired distortion penalty")
     ap.add_argument("--replay_dir", help="Evaluate saved waveform models without training or updating weights")
     ap.add_argument("--real_benchmark", action="store_true", help="Replay archived fits and refit conventional controls")
     ap.add_argument("--waveform_models", nargs="+", choices=("real", "complex", "radial"))
@@ -408,7 +409,25 @@ def _training_cases(noise, glitch, signal=None):
     )
 
 
-def _train_waveform(args, seed, model, x, fit, target, reference):
+def _joint_loss(model, base, signal, glitch, known, penalty):
+    """The injected difference is known even on real triggers where the glitch is unknown."""
+    import torch
+
+    def energy(z):
+        return z.abs().square().sum(-1)
+
+    g, h = model(torch.cat((base, base + signal)), components=True)
+    g0, g1 = g.chunk(2)
+    h0, h1 = h.chunk(2)
+    es, eg = energy(signal), energy(glitch)
+    # Above time-domain norm 40, weight relative errors linearly with glitch amplitude.
+    scale = torch.where(eg > 0, eg / (eg / (40**2 / 2)).clamp_min(1).sqrt(), es)
+    reconstruction = (energy(g0 - glitch) + energy(g1 - glitch)) / (2 * scale)
+    merger = torch.where(known, (energy(h0) + energy(h1 - signal)) / 2, energy(h1 - h0 - signal))
+    return reconstruction * known + (0.2 * merger + penalty * energy(g1 - g0)) / es
+
+
+def _train_waveform(args, seed, model, x, fit, target, reference, pairs=None):
     import torch
     from antiglitch.cvnn.es.sgd_trainer import _warmup_cosine_lr_lambda
 
@@ -425,11 +444,23 @@ def _train_waveform(args, seed, model, x, fit, target, reference):
         order = torch.randperm(rows, device=x.device, generator=rng)
         for ix in order.split(args.train_batch_size):
             # One case per window per epoch. Cycle every window through all cases.
-            case = (ix // sources + ix % sources + epoch) % cases
+            case = (ix // sources + ix % sources + epoch) % (4 if pairs is not None else cases)
             rot = torch.exp(2j * torch.pi * torch.rand(len(ix), 1, device=x.device, generator=rng))
             optimizer.zero_grad(set_to_none=True)
-            pred = model(x[case, ix] * rot, fit[case, ix] * rot)
-            loss = (pred - target[case, ix] * rot).abs().square().sum(1) / reference[case, ix]
+            if pairs is not None:
+                triggers, bank, inv = pairs
+                # Redraw the merger independently of the source and whiten with the recipient PSD.
+                phase, strength, loud = torch.rand(3, len(ix), 1, device=x.device, generator=rng)
+                s = bank[torch.randint(sources, ix.shape, device=x.device, generator=rng)] * inv[ix]
+                s = s / s.norm(dim=1, keepdim=True) * (6 * 4**strength / np.sqrt(2))
+                s = s * torch.exp(2j * torch.pi * phase)
+                g = target[0, ix] * torch.where(case[:, None] == 1, 2 * 6**loud, 1.)
+                g = g * (case[:, None] < 2)
+                base = torch.where(case[:, None] == 3, triggers[ix % sources], x[0, ix] + g)
+                loss = _joint_loss(model, base * rot, s, g * rot, case != 3, args.joint_weight)
+            else:
+                pred = model(x[case, ix] * rot, fit[case, ix] * rot)
+                loss = (pred - target[case, ix] * rot).abs().square().sum(1) / reference[case, ix]
             loss.mean().backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.sgd_grad_clip, error_if_nonfinite=True)
             optimizer.step()
@@ -476,6 +507,10 @@ def _compare_waveforms(args, outdir):
         raise ValueError("Waveform comparison requires positive epochs, batch size and gradient clip")
     if len(set(args.waveform_seeds)) != len(args.waveform_seeds):
         raise ValueError("Use distinct waveform seeds")
+    joint = args.joint_weight is not None
+    if joint and (not np.isfinite(args.joint_weight) or args.joint_weight < 0 or
+                  not (args.train_injections or args.replay_dir)):
+        raise ValueError("Joint estimation needs a finite nonnegative weight and training injections or replay")
     if args.replay_dir and (args.train_injections or (outdir / "waveforms.json").exists()):
         raise ValueError("Replay needs a fresh report path and no training injections")
     if args.match_reference and not (args.replay_dir and args.injections):
@@ -495,11 +530,21 @@ def _compare_waveforms(args, outdir):
             raise ValueError("Each injection needs finite positive in-band energy")
         return strain
 
+    pairs = None
     if not args.replay_dir:
         noise, glitch, freqs, weight = waveform_examples(train.dataset, device)
-        training = whitened(args.train_injections, train.dataset, weight) if args.train_injections else None
-        x, target, reference = _training_cases(noise, glitch, training)
-        fit = torch.stack([bank_estimate(case, freqs, weight) for case in x])
+        if joint:
+            bank = load_injections(args.train_injections, train.dataset.event_ids).to(device)
+            bank[:, [0, -1]] = 0
+            power = bank.abs().square().sum(1)
+            if not (torch.isfinite(power) & (power > 0)).all():
+                raise ValueError("Each training injection needs finite positive in-band energy")
+            pairs = torch.as_tensor(train.dataset.X_raw, device=device), bank, weight
+            x, target, fit, reference = noise[None], glitch[None], None, None
+        else:
+            training = whitened(args.train_injections, train.dataset, weight) if args.train_injections else None
+            x, target, reference = _training_cases(noise, glitch, training)
+            fit = torch.stack([bank_estimate(case, freqs, weight) for case in x])
     background, truth, freqs, inv = waveform_examples(ds, device)
     n = len(ds)
     raw = torch.as_tensor(ds.X_raw, device=device)
@@ -517,15 +562,16 @@ def _compare_waveforms(args, outdir):
     base = bank_estimate(observed, freqs, weights)
     report = dict(manifest_hash=ds.manifest_hash, split=ds.split, events=ds.event_ids.tolist(),
                   groups=ds.group_ids.tolist(), options=vars(args), models={})
+    if args.real_benchmark or joint:
+        report["sources"] = ds.test_ids.tolist()
     if args.real_benchmark:
-        sources = ds.test_ids.tolist()
-        report.update(sources=sources, archive={})
+        report["archive"] = {}
         for name in ("mle", "v3"):
             path = Path(args.datadir) / f"all_PE_{name}.json"
-            powers = archive_power(path, sources, raw, freqs, inv[:n], normalized=name == "mle")
+            powers = archive_power(path, report["sources"], raw, freqs, inv[:n], normalized=name == "mle")
             report["archive"][name] = dict(sha256=sha256(path.read_bytes()).hexdigest(), power512=powers)
     if not args.replay_dir:
-        report.update(n_train=len(noise), training_cases=len(x))
+        report.update(n_train=len(noise), training_cases=4 if joint else len(x))
     frozen = None
     if args.match_reference:
         frozen = json.loads(Path(args.match_reference).read_text())
@@ -546,7 +592,7 @@ def _compare_waveforms(args, outdir):
         metrics = dict(single=single, double=double, curved=extrapolated,
                        background=energy(removed) / energy(background[:n]),
                        real=energy(clean) / energy(real))
-        if args.real_benchmark:
+        if args.real_benchmark or joint:
             # Preserve the measured DC and Nyquist bins in the time-domain residual.
             metrics.update(power512=central_power(raw - centre), fit_power512=central_power(centre))
         if args.injections:
@@ -571,15 +617,18 @@ def _compare_waveforms(args, outdir):
             score(method, bank_estimate(observed, freqs, weights, method))
     variants = args.waveform_models or ("real", "complex")
     for seed in args.waveform_seeds:
-        for correction, variant in product((False, True), dict.fromkeys(variants)):
-            name = variant + ("_correction" if correction else "_direct")
+        for correction, variant in product((False,) if joint else (False, True), dict.fromkeys(variants)):
+            name = variant + ("_joint" if joint else "_correction" if correction else "_direct")
             complex_conv = variant == "complex"
             torch.manual_seed(seed)
-            model = WaveformCNN(complex_conv=complex_conv, correction=correction, radial=variant == "radial").to(device)
+            model = WaveformCNN(complex_conv=complex_conv, correction=correction,
+                                radial=variant == "radial", joint=joint).to(device)
             key = f"{name}_{seed}"
             metadata = dict(correction=correction, complex_conv=complex_conv, manifest_hash=ds.manifest_hash, seed=seed)
             if model.radial:
                 metadata["radial"] = True
+            if joint:
+                metadata["joint_weight"] = args.joint_weight
             path = Path(args.replay_dir or outdir) / f"{key}.pt"
             if args.replay_dir:
                 ckpt = torch.load(path, map_location=device, weights_only=True)
@@ -588,7 +637,7 @@ def _compare_waveforms(args, outdir):
                 model.load_state_dict(ckpt["model_state"])
                 history = []
             else:
-                history = _train_waveform(args, seed, model, x, fit, target, reference)
+                history = _train_waveform(args, seed, model, x, fit, target, reference, pairs)
                 torch.save(dict(model_state=model.state_dict(), **metadata), path)
             digest = sha256(path.read_bytes()).hexdigest()
             if frozen is not None and frozen["models"][key].get("checkpoint_sha256") != digest:
@@ -610,7 +659,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.waveform_seeds:
         return _compare_waveforms(args, outdir)
     if any((args.injections, args.train_injections, args.replay_dir, args.match_reference,
-            args.waveform_models, args.datadir != "data")):
+            args.waveform_models, args.datadir != "data", args.joint_weight is not None)):
         raise ValueError("Use --waveform_seeds for custom data and injections")
     grid = _build_grid(args)
     rows: list[dict[str, Any]] = []

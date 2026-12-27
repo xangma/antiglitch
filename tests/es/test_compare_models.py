@@ -294,6 +294,30 @@ def test_waveform_reconstruction(correction):
         assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
+def test_joint_estimator_and_paired_loss():
+    import torch
+    from antiglitch.cvnn.es_cvnn_models import WaveformCNN
+    from scripts.eval_static import signal_response
+
+    model = WaveformCNN(complex_conv=True, correction=False, joint=True)
+    x, signal, glitch = torch.randn(3, 4, 513, dtype=torch.complex64)
+    rotation = torch.exp(torch.tensor(1.4j))
+    g, h = model(x, components=True)
+    torch.testing.assert_close(g, model(x))
+    for y, rotated in zip((g, h), model(x * rotation, components=True), strict=True):
+        assert not y[:, [0, -1]].any()
+        torch.testing.assert_close(rotated, rotation * y, atol=2e-6, rtol=1e-5)
+    known = torch.tensor([True, True, False, False])
+    loss = compare_models._joint_loss(model, x, signal, glitch, known, 1.)
+    control = compare_models._joint_loss(model, x, signal, glitch, known, 0.)
+    _, distortion = signal_response(x - g, x + signal - model(x + signal), signal)
+    torch.testing.assert_close(loss - control, distortion.square())
+    other = compare_models._joint_loss(model, x, signal, glitch * 20, known, 1.)
+    torch.testing.assert_close(loss[~known], other[~known])
+    loss.mean().backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+
+
 def test_training_targets_exclude_signals():
     import torch
 
@@ -418,6 +442,18 @@ def test_waveform_comparison(tmp_path, raw_catalogue):
             assert np.isfinite(row["loss"]).all() and row["loss"] != models[key]["loss"]
         else:
             assert row == models[key]
+
+    joint = tmp_path / "joint"
+    options = [*args, "--joint_weight", "1", "--injections", str(signals)]
+    with pytest.raises(ValueError, match="training injections"):
+        compare_models.main(options)
+    compare_models.main([*options, "--train_injections", str(training), "--outdir", str(joint)])
+    loaded = tmp_path / "loaded"
+    compare_models.main([*options, "--replay_dir", str(joint), "--outdir", str(loaded)])
+    first, second = [json.loads((p / "waveforms.json").read_text())["models"] for p in (joint, loaded)]
+    for name in ("complex_joint_7", "radial_joint_7", "real_joint_7"):
+        assert np.isfinite(first[name]["loss"]).all()
+        assert first[name]["scores"] == second[name]["scores"]
 
 
 def test_phase_grid_uses_shared_optimizer_and_distinct_models(tmp_path, monkeypatch, raw_catalogue):

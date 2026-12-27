@@ -1011,22 +1011,31 @@ class GlitchParamEncoder(nn.Module):
 
 
 class WaveformCNN(nn.Module):
-    """Predict the full glitch, optionally as a correction to a fixed analytic fit."""
+    """Predict a glitch directly, as a correction, or jointly with a merger."""
 
-    def __init__(self, *, complex_conv: bool, correction: bool, radial: bool = False):
+    def __init__(self, *, complex_conv: bool, correction: bool, radial: bool = False, joint: bool = False):
         super().__init__()
         if radial and complex_conv:
             raise ValueError("The radial control uses unconstrained real filters")
+        if joint and correction:
+            raise ValueError("Joint estimation uses measured strain alone")
+        self.joint = joint
+        if joint:
+            # Zero time is at index 0. Keep ±96 samples and taper smoothly to zero at ±256.
+            lag = torch.arange(-512, 512).roll(512).abs()
+            self.register_buffer("taper", torch.sin((256 - lag).div(160).clamp(0, 1) * (math.pi / 2)).square())
         self.radial = radial
         self.complex_conv, self.correction = complex_conv, correction
         width, channels, dtype = (17, 1, torch.complex64) if complex_conv else (24, 2, torch.float32)
-        sizes = [channels * (1 + correction), *([width] * 6), channels]
+        sizes = [channels * (1 + correction), *([width] * 6), channels * (1 + joint)]
         self.layers = nn.ModuleList(
             nn.Conv1d(a, b, 5, padding=2*d, dilation=d, bias=not (complex_conv or radial), dtype=dtype)
             for a, b, d in zip(sizes[:-1], sizes[1:], (1, 2, 4, 8, 4, 2, 1), strict=True)
         )
 
-    def forward(self, data, fit=None):
+    def forward(self, data, fit=None, *, components=False):
+        if components and not self.joint:
+            raise ValueError("Only joint estimation returns both components")
         if self.correction and fit is None:
             raise ValueError("A correction requires an analytic fit")
         z = torch.stack((data, fit), 1) if self.correction else data[:, None]
@@ -1041,7 +1050,14 @@ class WaveformCNN(nn.Module):
             else:
                 z = z * torch.sigmoid(z.abs()) if self.complex_conv else F.silu(z)
         z = self.layers[-1](z)
-        pred = z[:, 0] if self.complex_conv else torch.complex(z[:, 0], z[:, 1])
+        if not self.complex_conv:
+            z = torch.complex(*z.chunk(2, dim=1))
+        if self.joint:
+            # A complex transform of positive frequencies preserves common phase rotations.
+            pulse = torch.fft.ifft(F.pad(z[:, 0], (1, 0)), n=1024)
+            glitch = F.pad(torch.fft.fft(pulse * self.taper)[:, 1:512], (1, 1))
+            return (glitch, F.pad(z[:, 1], (1, 1))) if components else glitch
+        pred = z[:, 0]
         return F.pad(pred + fit[:, 1:-1] if self.correction else pred, (1, 1))
 
 

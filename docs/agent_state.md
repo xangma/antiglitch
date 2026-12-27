@@ -55,3 +55,14 @@ Repeat with merger seed 20261229. For real triggers estimate the fraction a
 as in distortion10 using reference `distortion` in place of `overlap_distortion`.
 Score (1−a) P_input + a P_clean − a(1−a) P_fit using `power512` and `fit_power512`.
 Resolve archive mismatches before expanding the sample. Reserve the final split.
+
+## Joint estimation
+
+Preserve mergers on loud real triggers. Extended `WaveformCNN` in
+`antiglitch/cvnn/es_cvnn_models.py` and `_train_waveform` in
+`scripts/compare_models.py` with two heads for both complex and real controls.
+The paired loss needs no catalogue target on real data. Verified against
+`signal_response` with pytest in `tests/es/test_compare_models.py` and the
+parity suite, plus Ruff E9/F. Run the README joint comparison with seeds
+123–127, then replay on independent validation mergers. Report the full
+removal and matched distortion results by class before considering a test.

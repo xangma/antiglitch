@@ -107,6 +107,27 @@ merger energy. Each merger has whitened time-domain norm 12. `overlap` measures
 glitch error with a merger present. Check `overlap_gain` and `overlap_distortion`
 on those mixtures separately from `gain` and `distortion` on real triggers.
 
+### Joint glitch and merger estimation
+
+Add `--joint_weight 1 --waveform_models complex radial real` to the mixed
+training command with both injection files. Use the same flags for replay.
+Repeat with weight zero in a fresh directory to isolate the paired penalty.
+
+The shared convolutional network predicts two complex spectra. A smooth time
+window on the glitch head keeps the central ±11.7 ms and tapers to zero by
+±31.25 ms before projecting back onto positive frequencies. The merger head
+is auxiliary. Subtract only the glitch from the original measurement.
+
+Each update compares x and x+s with a randomly drawn training merger s,
+whitened for the recipient and scaled to norm 6–24 with independent phase.
+Cycle through ordinary and amplified (2–12 times) synthetic glitches,
+background alone and real triggers. Only synthetic pairs have known absolute
+targets. On real pairs train the change in merger prediction to reproduce s.
+The loss combines supervised glitch error, relative merger error (weight 0.2)
+and `joint_weight` times ‖G(x+s)−G(x)‖²/‖s‖² for the glitch estimator G.
+This last term measures squared signal distortion. Check `power512` alongside
+gain and distortion, since zero subtraction preserves every signal.
+
 ### Comparing at the same signal preservation
 
 Replay a training directory with its original seeds and a fresh output path.
